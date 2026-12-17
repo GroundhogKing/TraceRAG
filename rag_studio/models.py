@@ -1,0 +1,56 @@
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+from langchain_core.embeddings import Embeddings
+
+
+class Encoder:
+    def __init__(self, name):
+        from tokenizers import Tokenizer
+        import onnxruntime as ort
+
+        folder = Path(__file__).resolve().parents[1] / "data/models" / name
+        self.tokens = Tokenizer.from_file(str(folder / "tokenizer.json"))
+        self.tokens.enable_truncation(max_length=512)
+        self.tokens.enable_padding(pad_id=self.tokens.token_to_id("<pad>") or 0)
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 4
+        self.session = ort.InferenceSession(str(folder / "model_quantized.onnx"), options,
+                                            providers=["CPUExecutionProvider"])
+
+    def run(self, texts):
+        for start in range(0, len(texts), 8):
+            batch = self.tokens.encode_batch(texts[start:start + 8])
+            inputs = {"input_ids": np.asarray([s.ids for s in batch], dtype=np.int64),
+                      "attention_mask": np.asarray([s.attention_mask for s in batch], dtype=np.int64)}
+            if len(self.session.get_inputs()) == 3:
+                inputs["token_type_ids"] = np.zeros_like(inputs["input_ids"])
+            yield self.session.run(None, inputs)[0]
+
+
+@lru_cache(maxsize=2)
+def encoder(name):
+    try:
+        return Encoder(name)
+    except Exception as exc:
+        from .engine import WorkspaceError
+        raise WorkspaceError(f"无法加载 {name}，请在项目环境运行 python setup_models.py 后重试。") from exc
+
+
+class SemanticEmbeddings(Embeddings):
+    def embed_documents(self, texts):
+        vectors = []
+        for hidden in encoder("bge-small-zh-v1.5").run(texts):
+            cls = hidden[:, 0, :]
+            vectors.extend((cls / np.linalg.norm(cls, axis=1, keepdims=True)).tolist())
+        return vectors
+
+    def embed_query(self, text):
+        return self.embed_documents(["为这个句子生成表示以用于检索相关文章：" + text])[0]
+
+
+def rerank(question, texts):
+    pairs = [(question[:300], text) for text in texts]
+    return [float(x) for batch in encoder("bge-reranker-base").run(pairs) for x in batch[:, 0]]
+

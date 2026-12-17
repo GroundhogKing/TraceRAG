@@ -1,0 +1,211 @@
+"""Query planning, in-memory BM25 and reciprocal rank fusion."""
+import json
+import re
+import math
+from collections import Counter, defaultdict
+from dataclasses import dataclass, asdict
+from time import perf_counter
+
+from .models import rerank
+
+PRESETS = {"快速": (False, False, False), "均衡": (True, False, True), "深度": (True, True, True)}
+
+
+@dataclass(frozen=True)
+class Options:
+    rewrite: bool = True
+    multi: bool = False
+    rerank: bool = True
+    k: int = 5
+
+    @property
+    def preset(self):
+        flags = self.rewrite, self.multi, self.rerank
+        return next((name for name, values in PRESETS.items() if values == flags), "自定义")
+
+
+def keywords(text):
+    from .engine import terms
+    return [t for t in terms(text) if len(t) > 1 or t.isascii()] + re.findall(
+        r"[a-z0-9]+(?:[-._/][a-z0-9]+)+", text.lower())
+
+
+class BM25:
+    def __init__(self, records):
+        self.docs = {}
+        self.postings = defaultdict(list)
+        self.lengths = {}
+        for meta, body in zip(records["metadatas"], records["documents"]):
+            key = meta["document_id"], meta["chunk"]
+            self.docs[key] = meta, body
+            tokens = keywords(meta["name"] + " " + meta.get("position", "") + " " + body)
+            self.lengths[key] = len(tokens)
+            for token, count in Counter(tokens).items():
+                self.postings[token].append((key, count))
+        self.avg = sum(self.lengths.values()) / max(1, len(self.docs)) or 1
+
+    def search(self, query, limit):
+        scores = Counter()
+        for token in sorted(set(keywords(query))):
+            hits = self.postings.get(token, ())
+            idf = math.log((len(self.docs) + 1) / (len(hits) + 0.5))
+            for key, tf in hits:
+                norm = 0.25 + 0.75 * self.lengths[key] / self.avg
+                scores[key] += idf * tf * 2.5 / (tf + 1.5 * norm)
+        return [key for key, _ in scores.most_common(limit)]
+
+
+def local_plan(question, history, options):
+    query = question
+    if options.rewrite:
+        query = re.sub(r"^(请问|请帮我查一下|我想知道|能否告诉我)[， ]*", "", question) or question
+        if history and re.match(r"^(那|它|这|他|她|还|具体|其中|然后|为什么|多少|多久|谁|what about)", query, re.I):
+            query = history[-1][0][:180] + " " + query
+    variants = []
+    if options.multi:
+        synonyms = {"什么时候开始": "开始日期", "什么时候": "时间", "多久": "时长", "内测": "内部测试", "条件": "要求",
+                    "开始": "启动", "响应": "处理", "费用": "成本", "提高": "提升", "速度": "性能"}
+        expanded = re.sub("|".join(synonyms), lambda m: synonyms[m[0]], query)
+        compact = re.sub(r"请问|有哪些|是什么|如何|怎么|的|呢|吗|[？?。，！!]", " ", query).strip()
+        compact = re.sub(r"什么时候开始", "开始时间", compact)
+        parts = re.split(r"[，、？?]|以及|并且|和", compact)
+        variants = [expanded, compact, *(part for part in parts if len(part.strip()) >= 3)]
+        if not any(v.strip() and v.strip() != query for v in variants):
+            variants.append(f"关于{query}的相关规定与说明")
+    return query, variants
+
+
+def plan(workspace, question, history, options, use_llm):
+    primary, variants = local_plan(question, history, options)
+    method = "本地规则" if options.rewrite or options.multi else "原始问题"
+    if use_llm and (options.rewrite or options.multi):
+        instructions = "为资料检索准备查询。保留编号、时间和否定条件。只输出 JSON 对象。"
+        instructions += "用字段 query 返回独立检索问题。仅在需要补全指代或消除歧义时改写，原询问已经清晰时逐字保留。" if options.rewrite else "保持原问不变。"
+        instructions += "给出两个互补检索问题，字段 variants，字符串数组。" if options.multi else ""
+        payload = {"question": question}
+        if options.rewrite:
+            payload["history"] = [(q[:500], a[:900]) for q, a in history[-3:]]
+        try:
+            response = workspace.config.invoke([
+                ("system", instructions), ("human", json.dumps(payload, ensure_ascii=False))], timeout=35)
+            data = json.loads(response.removeprefix("```json").removesuffix("```"))
+            new = data.get("query") if options.rewrite else question
+            extras = data.get("variants") if options.multi else []
+            if not isinstance(new, str) or not new.strip() or not isinstance(extras, list):
+                raise ValueError
+            if options.multi and not any(isinstance(v, str) and v.strip() for v in extras):
+                raise ValueError
+            primary, variants = new.strip()[:1500], extras
+            method = workspace.config.label
+        except Exception:
+            method = f"{workspace.config.label} 查询处理失败，已使用本地规则"
+    queries = [primary]
+    if options.multi:
+        for v in [question, *variants]:
+            if isinstance(v, str) and v.strip() and v.strip() not in queries:
+                queries.append(v.strip()[:1500])
+            if len(queries) >= 4:
+                break
+    return queries, method
+
+
+def query_steps(trace, method, elapsed):
+    """Split a single planning request without counting its duration twice."""
+    original = trace["question"]
+    queries = trace["queries"]
+    cfg = trace["options"]
+    rewrite = cfg["rewrite"] and bool(queries)
+    multi = cfg["multi"] and bool(queries)
+    primary = queries[0] if rewrite else original
+    status = ("无可检索资料，保留原询问" if not queries else
+              "已关闭，保留原询问" if not rewrite else
+              "保留原询问" if primary == original else "已改写")
+    first = f"原询问　{original}\n改写后　{primary}" if primary != original else f"原询问　{original}"
+    second = ("无可检索资料，未生成" if not queries else
+              "已关闭，仅使用主询问" if not multi else
+              f"共 {len(queries)} 条检索询问（含主询问）")
+    if multi:
+        second += "\n" + "\n".join(f"{i}   {q}" for i, q in enumerate(queries, 1))
+    if rewrite:
+        first += "\n" + method
+    elif multi:
+        second += "\n" + method
+    return [
+        dict(title="查询改写", detail=first, status=status, ms=elapsed if rewrite else None,
+             timing="两项合计" if rewrite and multi else ""),
+        dict(title="多询问生成", detail=second, ms=elapsed if not rewrite else None,
+             timing="耗时已计入上一步" if rewrite and multi else "未执行" if not multi else ""),
+    ]
+
+
+def display_steps(trace):
+    steps = trace["steps"]
+    if steps and steps[0]["title"] == "查询规划":
+        old = steps[0]
+        method = old["detail"].split("\n", 1)[0].replace("查询规划失败", "查询处理失败")
+        return query_steps(trace, method, old["ms"]) + steps[1:]
+    return steps
+
+
+def retrieve(workspace, question, scope, history, options, use_llm):
+    from .engine import Source
+    start = last = perf_counter()
+    trace = dict(options=asdict(options), preset=options.preset, question=question, steps=[])
+
+    def step(title, detail):
+        nonlocal last
+        now = perf_counter()
+        trace["steps"].append(dict(title=title, detail=detail, ms=round((now-last)*1000, 2)))
+        last = now
+
+    where = {"document_id": scope} if scope else None
+    if workspace.sparse is None or workspace.sparse[0] != scope:
+        workspace.sparse = scope, BM25(workspace.store.get(where=where, include=["documents", "metadatas"]))
+    corpus = workspace.sparse[1]
+    trace["scope"] = next(iter(corpus.docs.values()))[0]["name"] if scope and corpus.docs else "全部资料"
+    if not corpus.docs or not question.strip():
+        trace.update(queries=[], dense=0, sparse=0, unique=0, ranks=[])
+        trace["steps"].extend(query_steps(trace, "", None))
+        step("混合检索与 RRF 融合", "无可检索资料")
+        step("重排序", "无候选片段")
+        return [], trace, start, last
+    plan_start = perf_counter()
+    queries, method = plan(workspace, question, history, options, use_llm)
+    trace["queries"] = queries
+    last = perf_counter()
+    trace["steps"].extend(query_steps(trace, method, round((last - plan_start) * 1000, 2)))
+    scores = Counter()
+    dense_count = sparse_count = 0
+    for query in queries:
+        dense = []
+        for doc, distance in workspace.store.similarity_search_with_score(query, k=12, filter=where):
+            meta = doc.metadata
+            if 1 - distance >= 0.40:
+                dense.append((meta["document_id"], meta["chunk"]))
+        sparse = corpus.search(query, 12)
+        dense_count += len(dense)
+        sparse_count += len(sparse)
+        for hits in (dense, sparse):
+            for rank, key in enumerate(hits, 1):
+                if key in corpus.docs:
+                    scores[key] += 1 / (60 + rank)
+    trace.update(dense=dense_count, sparse=sparse_count, unique=len(scores))
+    step("混合检索与 RRF 融合", f"语义 {dense_count} 条  ·  BM25 {sparse_count} 条  →  去重后 {len(scores)} 条")
+    candidates = [key for key, _ in scores.most_common(20)]
+    ranked = candidates
+    logits = {}
+    if options.rerank and candidates:
+        logits = dict(zip(candidates, rerank(queries[0], [corpus.docs[c][0]["name"] + "\n" + corpus.docs[c][1] for c in candidates])))
+        ranked = sorted((c for c in candidates if logits[c] >= -4), key=logits.get, reverse=True)
+    selected = ranked[:options.k]
+    detail = ("BGE 交叉编码器" if candidates else "无候选片段") if options.rerank else "关闭，沿用 RRF 顺序"
+    step("重排序", f"{detail}  ·  {len(candidates)} 个候选  →  选取 {len(selected)} 个")
+    sources = []
+    trace["ranks"] = []
+    for key in selected:
+        meta, body = corpus.docs[key]
+        sources.append(Source.from_record(meta, body))
+        trace["ranks"].append(dict(name=meta["name"], chunk=meta["chunk"], before=candidates.index(key)+1,
+                                   rrf=round(scores[key], 5), score=round(logits[key], 3) if logits else None))
+    return sources, trace, start, last
+
