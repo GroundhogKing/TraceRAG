@@ -175,7 +175,7 @@ def display_steps(trace):
 
 
 def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=None):
-    from .engine import Source
+    from .engine import Source, WorkspaceError
     start = last = perf_counter()
     trace = dict(options=asdict(options), preset=options.preset, question=question, steps=[])
 
@@ -186,6 +186,17 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
         last = now
 
     where = {"document_id": scope} if scope else None
+    cache_key = scope
+    base = None
+    if scope and scope.startswith("kb:"):
+        base = workspace.archive.bases().get(scope)
+        if not base:
+            raise WorkspaceError("知识库已删除，请重新选择检索范围。")
+        if not base.documents:
+            raise WorkspaceError("知识库为空，请先在资料库中编辑知识库并添加文档。")
+        where = {"document_id": {"$in": list(base.documents)}}
+        cache_key = (scope, base.documents)
+        trace["base_documents"] = list(base.documents)
     method = options.method
     # Single-channel multi-query fusion retains the original equal weights and C.
     params = options if method == "hybrid" else Options()
@@ -196,13 +207,13 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
         sample = workspace.store.get(where=where, limit=1, include=["metadatas"])["metadatas"]
         first = sample[0] if sample else None
     else:
-        if workspace.sparse is None or workspace.sparse[0] != scope:
+        if workspace.sparse is None or workspace.sparse[0] != cache_key:
             records = workspace.store.get(where=where, include=["documents", "metadatas"])
-            workspace.sparse = scope, BM25(records)
+            workspace.sparse = cache_key, BM25(records)
         corpus = workspace.sparse[1]
         docs = corpus.docs
         first = next(iter(docs.values()))[0] if docs else None
-    trace["scope"] = first["name"] if scope and first else "全部资料"
+    trace["scope"] = base.title if base else (first["name"] if scope and first else "全部资料")
     if not first or not question.strip():
         trace.update(queries=[], dense=0, sparse=0, unique=0, ranks=[])
         trace["steps"].extend(query_steps(trace, "", None))

@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
 )
 
 from .history import History
+from .knowledge_dialog import KnowledgeDialog
+from .knowledge_page import KnowledgePage, document_row
 from .prompts import PromptLibrary, MODES
 from .prompt_dialog import PromptDialog
 from .inspector import SettingsDialog, TraceDialog
@@ -23,7 +25,7 @@ from .parsing import SUPPORTED_TYPES, IMAGES
 from .report_dialog import ParseReport, show_image
 from dataclasses import replace
 from .evaluation.page import EvaluationPage
-from .engine import Answer, ImportReport, LibraryEntry, SAMPLE, Source, Workspace, WorkspaceError
+from .engine import Answer, ImportReport, LibraryEntry, SAMPLE, Source, Workspace, WorkspaceError, collect_files
 from .widgets import SelectBox, AnswerView, QuestionEdit, button, clear_widgets, icon, label, panel, scroll_column, symbol
 
 EXAMPLE_QUESTIONS = (
@@ -100,6 +102,8 @@ class StudioWindow(QMainWindow, ConversationPanel):
         self.pages.addWidget(self.build_library())
         self.evaluation = EvaluationPage(self)
         self.pages.addWidget(self.evaluation)
+        self.knowledge = KnowledgePage(self)
+        self.pages.addWidget(self.knowledge)
         self.controls.append(self.evaluation)
         work_layout.addWidget(self.pages, 1)
         layout.addWidget(work_area, 1)
@@ -175,9 +179,10 @@ class StudioWindow(QMainWindow, ConversationPanel):
         row.addWidget(self.manage)
         row.addStretch(1)
         self.status = label("", "notice")
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.parsing_status.connect(self.status.setText)
         self.workspace.progress = self.parsing_status.emit
-        row.addWidget(self.status)
+        row.addWidget(self.status, 3)
         self.mode_badge = self.action("本地检索", "search", "tag", self.model_settings, "切换问答模式")
         row.addWidget(self.mode_badge)
         row.addWidget(self.action("导入资料", "upload", "primary", self.choose_files, "导入资料（Ctrl+O）"))
@@ -313,6 +318,8 @@ class StudioWindow(QMainWindow, ConversationPanel):
         column.setSpacing(14)
         header = QHBoxLayout()
         header.addWidget(label("资料库", "title"), 1)
+        header.addWidget(self.action("导入文件夹", "upload", "tag", self.choose_folder))
+        header.addWidget(self.action("新建知识库", "library", "tag", lambda: self.edit_base()))
         self.vision_button = self.action("视觉分析 · 关闭", "sliders", "tag", self.configure_vision)
         header.addWidget(self.vision_button)
         column.addLayout(header)
@@ -367,7 +374,7 @@ class StudioWindow(QMainWindow, ConversationPanel):
 
     def update_controls(self):
         idle = self.worker is None
-        for widget in self.controls + self.library_controls:
+        for widget in self.controls + self.library_controls + self.knowledge.controls:
             widget.setEnabled(idle)
         if self.welcome is not None:
             for widget in [self.hero_sample, *self.prompt_buttons]:
@@ -416,6 +423,13 @@ class StudioWindow(QMainWindow, ConversationPanel):
         paths, _ = QFileDialog.getOpenFileNames(self, "导入资料", "", "支持的资料 (" + " ".join("*" + ext for ext in sorted(SUPPORTED_TYPES)) + ")")
         if paths:
             self.import_files([Path(path) for path in paths])
+
+    def choose_folder(self):
+        if self.worker:
+            return
+        folder = QFileDialog.getExistingDirectory(self, "导入文件夹（包含子文件夹）")
+        if folder:
+            self.import_files([Path(folder)])
 
     def dragEnterEvent(self, event):
         if not self.worker and any(url.isLocalFile() for url in event.mimeData().urls()):
@@ -483,16 +497,29 @@ class StudioWindow(QMainWindow, ConversationPanel):
         self.start_task("正在加载解析报告…", lambda: self.workspace.report(entry.document_id), display)
 
     def import_files(self, paths: list[Path], question: str = "", sample_id=None):
-        if not self.confirm_vision(paths):
-            return
-        def complete(report: ImportReport):
+        key = self.knowledge.key if self.pages.currentWidget() is self.knowledge and not sample_id else None
+
+        def scan_complete(result):
+            files, errors = result
+            if not files:
+                self.show_notice("未找到可导入的资料", "\n".join(errors[:5]) or "文件夹及子文件夹中没有支持的文件。")
+                return
+            if not self.confirm_vision(files):
+                return
+            self.start_task("正在读取和索引资料…",
+                            lambda: self.workspace.import_files(files, self.vision, base_id=key),
+                            lambda report: complete(report, errors))
+
+        def complete(report: ImportReport, scan_errors):
             self.refresh_library(report.entries)
-            summary = f"已导入 {report.added} 份"
-            if report.duplicates:
+            summary = f"加入知识库 {report.joined} 份 · 新建索引 {report.added} 份" if key else f"已导入 {report.added} 份"
+            if report.duplicates and not key:
                 summary += f" · 已跳过 {report.duplicates} 份重复资料"
             self.status.setText(summary)
-            if report.errors:
-                self.show_notice("部分资料未导入" if report.added else "资料未导入", "\n".join(report.errors))
+            errors = scan_errors + report.errors
+            if errors:
+                self.show_notice("导入结果", f"{summary}，{len(errors)} 项失败\n" + "\n".join(errors[:8])
+                                 + ("\n仅显示前 8 项错误。" if len(errors) > 8 else ""))
             elif sample_id:
                 index = self.scope.findData(sample_id)
                 if index < 0:
@@ -507,20 +534,69 @@ class StudioWindow(QMainWindow, ConversationPanel):
             elif self.pages.currentIndex() == 0:
                 self.question.setFocus()
 
-        self.start_task("正在读取和索引资料…", lambda: self.workspace.import_files(paths, self.vision), complete)
+        self.start_task("正在扫描文件…", lambda: collect_files(paths), scan_complete)
+
+    def open_base(self, key):
+        self.knowledge.refresh(key)
+        self.pages.setCurrentWidget(self.knowledge)
+        self.breadcrumb.setText("资料库 / 知识库详情")
+        self.status.clear()
+
+    def edit_base(self, base=None):
+        dialog = KnowledgeDialog(self, base)
+        if dialog.exec():
+            self.refresh_library(self.entries)
+            if base is None:
+                self.open_base(dialog.key)
+        dialog.deleteLater()
+
+    def use_base(self, key):
+        self.scope.setCurrentIndex(self.scope.findData(key))
+        self.open_chat()
+        self.question.setFocus()
 
     def refresh_library(self, entries: list[LibraryEntry]):
         selected = self.scope.currentData()
+        missing_scope = self.scope.count() > 0 and self.scope.currentIndex() < 0
+        self.bases = self.workspace.archive.bases()
         self.scope.clear()
         self.scope.addItem("全部资料", None)
+        for base in self.bases.values():
+            self.scope.addItem(base.title, base.id)
         for entry in entries:
             self.scope.addItem(entry.name, entry.document_id)
-        self.scope.setCurrentIndex(self.scope.findData(selected))
+        self.scope.setCurrentIndex(-1 if missing_scope else self.scope.findData(selected))
         self.entries = entries
         self.doc_count.setText(f"{len(entries)} 份文档")
         self.chunk_count.setText(f"{sum(item.chunks for item in entries)} 个片段 · ChromaDB")
         self.library_controls.clear()
         clear_widgets(self.file_list)
+        if self.bases:
+            self.file_list.addWidget(label("知识库", "subhead"))
+            for base in self.bases.values():
+                frame = panel("fileRow")
+                row = QHBoxLayout(frame)
+                row.setContentsMargins(13, 10, 12, 10)
+                row.addWidget(symbol("library", 20, 40))
+                info = QVBoxLayout()
+                info.addWidget(label(base.name, wrap=True))
+                info.addWidget(label(f"{len(base.documents)} 份文档" if base.documents else "编辑知识库以添加文档", "fine"))
+                row.addLayout(info, 1)
+                details = button("查看详情", "library", "tag")
+                details.clicked.connect(lambda _, key=base.id: self.open_base(key))
+                row.addWidget(details)
+                self.library_controls.append(details)
+                edit = button("编辑", role="quiet")
+                edit.clicked.connect(lambda _, b=base: self.edit_base(b))
+                row.addWidget(edit)
+                self.library_controls.append(edit)
+                if base.documents:
+                    chat = button("在库中提问", role="tag")
+                    chat.clicked.connect(lambda _, key=base.id: self.use_base(key))
+                    row.addWidget(chat)
+                    self.library_controls.append(chat)
+                self.file_list.addWidget(frame)
+            self.file_list.addWidget(label("全部文档", "subhead"))
         if not entries:
             empty = panel("empty")
             box = QVBoxLayout(empty)
@@ -536,31 +612,18 @@ class StudioWindow(QMainWindow, ConversationPanel):
             self.library_controls.append(sample)
             self.file_list.addWidget(empty)
         for entry in entries:
-            frame = panel("fileRow")
-            row = QHBoxLayout(frame)
-            row.setContentsMargins(13, 10, 12, 10)
-            row.setSpacing(12)
-            row.addWidget(symbol("document", 20, 40))
-            info = QVBoxLayout()
-            info.setSpacing(4)
-            info.addWidget(label(entry.name, wrap=True))
-            info.addWidget(label(f"{Path(entry.name).suffix[1:].upper()} · {entry.chunks} 个片段", "fine"))
-            row.addLayout(info, 1)
-            report = button("解析报告", "document", "tag")
-            report.clicked.connect(lambda _checked=False, item=entry: self.open_report(item))
-            row.addWidget(report)
-            self.library_controls.append(report)
-            remove = button("移除索引", role="quiet")
-            remove.clicked.connect(lambda _checked=False, item=entry: self.remove_file(item))
-            row.addWidget(remove)
-            self.library_controls.append(remove)
-            self.file_list.addWidget(frame)
+            self.file_list.addWidget(document_row(entry, self.open_report, self.remove_file, self.library_controls))
+        if self.pages.currentWidget() is self.knowledge:
+            if self.knowledge.key in self.bases:
+                self.knowledge.refresh(self.knowledge.key)
+            else:
+                self.open_library()
         self.update_controls()
 
     def remove_file(self, entry: LibraryEntry):
         box = QMessageBox(QMessageBox.Icon.Question, "移除资料索引", "", parent=self)
         box.setTextFormat(Qt.TextFormat.PlainText)
-        box.setText(f"从资料库移除「{entry.name}」？解析报告和图片预览也会移除。原始文件及历史会话中的文字快照会保留。")
+        box.setText(f"从资料库及所有知识库移除「{entry.name}」？解析报告和图片预览也会移除。原始文件及历史会话中的文字快照会保留。")
         remove = box.addButton("移除索引", QMessageBox.ButtonRole.DestructiveRole)
         cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(cancel)
@@ -574,8 +637,13 @@ class StudioWindow(QMainWindow, ConversationPanel):
             return
         template = self.prompts.current
         free = self.use_llm and template is not None and template.mode == "free"
-        if not free and self.scope.currentIndex() < 0 and self.entries:
+        scope = self.scope.currentData()
+        base = self.bases.get(scope)
+        if not free and self.scope.currentIndex() < 0:
             self.status.setText("请先选择资料范围")
+            return
+        if not free and base and not base.documents:
+            self.status.setText("知识库为空，请先在资料库中编辑知识库并添加文档")
             return
         if len(question) > 1500:
             self.status.setText("请将问题缩短到 1500 字以内")
@@ -616,9 +684,9 @@ class StudioWindow(QMainWindow, ConversationPanel):
             if not self.question.toPlainText().strip():
                 self.question.setPlainText(question)
 
-        scope = self.scope.currentData()
         recent = self.history.turns(self.chat_id)[-3:]
         history = tuple((t.question, t.answer.text) for t in recent if t.scope == scope
+                        and (not base or free or (t.answer.trace or {}).get("base_documents") == list(base.documents))
                         and (not free or (t.answer.trace or {}).get("prompt", {}).get("mode") == "free"))
         use_llm = self.use_llm
         self.start_task("模型正在回答…" if use_llm else "正在检索…",

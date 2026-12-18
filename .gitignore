@@ -16,3 +16,4 @@ data/
 build/
 dist/
 .vscode
+AGENTS.md

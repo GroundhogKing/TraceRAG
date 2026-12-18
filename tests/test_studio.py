@@ -228,6 +228,89 @@ class StudioTests(unittest.TestCase):
             time.sleep(0.03)
         self.fail("后台任务超时")
 
+    def test_knowledge_base(self):
+        from PySide6.QtCore import Qt
+        from rag_studio.knowledge_dialog import KnowledgeDialog
+        from rag_studio.engine import WorkspaceError
+
+        workspace = Workspace(AppConfig(), self.root / "bases" / "index")
+        with patch("rag_studio.engine.SemanticEmbeddings") as model:
+            model.return_value.embed_documents.side_effect = lambda texts: [[1., 0.]] * len(texts)
+            model.return_value.embed_query.return_value = [1., 0.]
+            files = [self.root / f"{i}.txt" for i in range(3)]
+            for i, path in enumerate(files):
+                path.write_text(f"shared content {i}", encoding="utf-8")
+            self.assertEqual(workspace.import_files(files).added, 3)
+        win = StudioWindow(workspace)
+        self.wait_idle(win)
+        dialog = KnowledgeDialog(win)
+        dialog.name.setText("项目资料")
+        for i in range(2):
+            dialog.docs.item(i).setCheckState(Qt.CheckState.Checked)
+        dialog.save()
+        win.refresh_library(win.entries)
+        win.use_base(dialog.key)
+        key = win.scope.currentData()
+        self.assertTrue(key.startswith("kb:"))
+
+        def search(method):
+            return workspace.ask("shared", False, scope=key, options=Options(False, False, False, method=method))
+
+        for method in ("dense", "bm25", "hybrid"):
+            answer = search(method)
+            self.assertEqual({s.name for s in answer.sources}, {"0.txt", "1.txt"})
+            self.assertIn("项目资料", answer.trace["scope"])
+        doc = win.entries[1].document_id
+        workspace.archive.save_base("项目资料", [doc], key)
+        self.assertEqual([s.name for s in search("bm25").sources], ["1.txt"])
+        workspace.remove(doc)
+        with self.assertRaises(WorkspaceError):
+            search("hybrid")
+        workspace.archive.delete_base(key)
+        with self.assertRaises(WorkspaceError):
+            search("dense")
+        self.assertEqual(len(workspace.library()), 2)
+        win.close()
+
+    def test_base_import(self):
+        folder = self.root / "batch"
+        nested = folder / "sub"
+        nested.mkdir(parents=True)
+        first = folder / "intro.txt"
+        first.write_text("shared introduction", encoding="utf-8")
+        (nested / "notes.MD").write_text("shared notes", encoding="utf-8")
+        (nested / "copy.txt").write_bytes(first.read_bytes())
+        (nested / "ignored.bin").write_bytes(b"ignored")
+        (nested / "empty.txt").touch()
+        workspace = Workspace(AppConfig(), self.root / "batch-test" / "index")
+        with patch("rag_studio.engine.SemanticEmbeddings") as model:
+            model.return_value.embed_documents.side_effect = lambda texts: [[1., 0.]] * len(texts)
+            workspace.import_files([first])
+        key = workspace.archive.save_base("项目资料", [])
+        win = StudioWindow(workspace)
+        win.show()
+        self.wait_idle(win)
+        win.open_library()
+        next(b for b in win.library_controls if b.text() == "查看详情").click()
+        self.assertEqual(win.pages.currentWidget(), win.knowledge)
+        with patch("rag_studio.window.QFileDialog.getOpenFileNames", return_value=([str(first)], "")):
+            win.choose_files()
+            self.wait_idle(win)
+        self.assertEqual(len(win.bases[key].documents), 1)
+        with patch("rag_studio.window.QFileDialog.getExistingDirectory", return_value=str(folder)), \
+                patch.object(win, "show_notice") as notice:
+            win.choose_folder()
+            self.wait_idle(win)
+            self.assertIn("empty.txt", notice.call_args.args[1])
+        self.assertEqual(win.knowledge.rows.count(), 2)
+        self.assertEqual(len(win.entries), 2)
+        win.knowledge.controls[1].click()
+        self.assertEqual(len(win.bases[key].documents), 1)
+        self.assertEqual(len(workspace.library()), 2)
+        win.knowledge.ask.click()
+        self.assertEqual(win.scope.currentData(), key)
+        win.close()
+
     def test_window(self):
         workspace = Workspace(AppConfig(), self.root / "readme" / "index")
         win = StudioWindow(workspace)

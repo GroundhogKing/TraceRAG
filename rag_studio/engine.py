@@ -37,6 +37,30 @@ class ImportReport:
     added: int
     duplicates: int
     errors: list[str]
+    joined: int = 0
+
+
+def collect_files(paths: list[Path]) -> tuple[list[Path], list[str]]:
+    """Expand dropped directories before asking for vision consent."""
+    files = {}
+    errors = []
+
+    def unreadable(error):
+        errors.append(f"{error.filename} · 无法读取目录。")
+
+    for path in paths:
+        if not path.is_dir():
+            files[path] = None
+            continue
+        for root, dirs, names in path.walk(on_error=unreadable):
+            dirs[:] = sorted(d for d in dirs if d not in {".git", ".venv", "__pycache__"}
+                             and not (root / d).is_junction())
+            for name in sorted(names):
+                file = root / name
+                if (file.suffix.lower() in SUPPORTED_TYPES and not name.startswith("~$")
+                        and not file.is_symlink() and file.is_file()):
+                    files[file] = None
+    return list(files), errors
 
 
 @dataclass(frozen=True)
@@ -142,22 +166,28 @@ class Workspace:
             key=lambda entry: entry.name.casefold(),
         )
 
-    def import_files(self, files: list[Path], vision=None) -> ImportReport:
+    def import_files(self, files: list[Path], vision=None, *, base_id=None) -> ImportReport:
+        if base_id and base_id not in self.archive.bases():
+            raise WorkspaceError("知识库已删除，请重新选择。")
         self.sparse = None
         added = duplicates = 0
+        documents = set()
         errors = []
         for idx, path in enumerate(files, 1):
             if self.progress:
                 self.progress(f"读取文档 {idx}/{len(files)} · {path.name[:16]}")
             try:
-                if self._add_file(path, vision):
+                document_id, created = self._add_file(path, vision)
+                documents.add(document_id)
+                if created:
                     added += 1
                 else:
                     duplicates += 1
             except (OSError, WorkspaceError) as error:
                 detail = str(error) if isinstance(error, WorkspaceError) else "无法读取文件。"
-                errors.append(f"{path.name} · {detail}")
-        return ImportReport(self.library(), added, duplicates, errors)
+                errors.append(f"{path} · {detail}")
+        joined = self.archive.add_members(base_id, documents) if base_id and documents else 0
+        return ImportReport(self.library(), added, duplicates, errors, joined)
 
     def chunks(self, doc):
         records = self.store.get(where={"document_id": doc}, include=["documents", "metadatas"])
@@ -173,7 +203,7 @@ class Workspace:
         self._add_file(path or self.archive.original(doc), vision, doc)
         return self.library()
 
-    def _add_file(self, path: Path, vision=None, replace_id=None) -> bool:
+    def _add_file(self, path: Path, vision=None, replace_id=None) -> tuple[str, bool]:
         from langchain_core.documents import Document
         from langchain_text_splitters import RecursiveCharacterTextSplitter
 
@@ -189,7 +219,7 @@ class Workspace:
             raise WorkspaceError("文件内容与原索引不一致，请作为新文件导入。")
         store = self.store
         if not replace_id and store.get(where={"document_id": document_id}, limit=1, include=[])["ids"]:
-            return False
+            return document_id, False
 
         start = perf_counter()
         parsed = parse(content, suffix, vision, self.progress)
@@ -248,7 +278,7 @@ class Workspace:
             if isinstance(exc, WorkspaceError):
                 raise
             raise WorkspaceError("索引写入失败，请检查磁盘空间和模型文件。") from exc
-        return True
+        return document_id, True
 
     def remove(self, document_id: str) -> list[LibraryEntry]:
         self.sparse = None

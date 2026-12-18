@@ -65,7 +65,7 @@ class ConversationPanel:
         self.show_sources(turns[-1].answer.sources)
         self.scope.setCurrentIndex(self.scope.findData(turns[-1].scope))
         if turns[-1].scope and not self.scope.currentData():
-            self.status.setText("原文档已移除，请重新选择范围")
+            self.status.setText("原文档或知识库已移除，请重新选择范围")
 
     def chat_menu(self, pos=None):
         if self.worker:
