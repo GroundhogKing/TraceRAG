@@ -172,7 +172,7 @@ class EvaluationPage(QWidget):
         count = sum(bool(q["evidence"]) for q in self.rows)
         self.stats.setText(f"{len(self.rows)} 道问题    ·    {count} 道已标注证据")
         if self.meta:
-            self.stats.setText(f"内置只读   ·   {count} 道已标注   ·   20 篇独立文档")
+            self.stats.setText(f"内置只读   ·   {count} 道已标注   ·   {len(self.meta['catalog'])} 篇独立文档")
         if self.reviewing:
             self.stats.setText(f"{len(self.rows)} 条建议待确认")
         self.list.clear()

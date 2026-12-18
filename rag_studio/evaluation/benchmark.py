@@ -14,8 +14,9 @@ from ..llm import WorkspaceError
 from ..models import EMBEDDING_MODEL, RERANKER_MODEL
 from .storage import CATEGORIES, annotation, field, validate
 
-BUNDLED = ROOT / "benchmarks" / "TraceRAG-Bench-Lite-v1.0.zip"
-SIZES = {"quick_20": "快速 20", "standard_100": "标准 100", "full_200": "完整 200"}
+BUNDLED = ROOT / "benchmarks" / "TraceRAG-Bench-Lite-v2.0.zip"
+LEGACY = BUNDLED.with_name("TraceRAG-Bench-Lite-v1.0.zip")
+DOCUMENT_COUNTS = {"1.0": 20, "1.0-semantic": 20, "2.0": 40}
 SETTINGS = dict(chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP, embedding=EMBEDDING_MODEL,
                 reranker=RERANKER_MODEL, parser="markdown-v1")
 LEGACY_SETTINGS = dict(SETTINGS, embedding="bge-small-zh-v1.5")
@@ -40,9 +41,15 @@ class Package:
     labels: dict | None
     version: str = "1.0"
 
+    @property
+    def sizes(self):
+        n = len(self.docs)
+        return {f"quick_{n}": f"快速 {n}", f"standard_{5*n}": f"标准 {5*n}", f"full_{10*n}": f"完整 {10*n}"}
+
     def select(self, size, domain="", category=""):
         return [uid for uid in self.subsets[size]
-                if (not domain or self.docs[uid[:3]]["domain"] == domain)
+                if (not domain or self.docs[uid[:3]]["domain"] == domain
+                    or self.docs[uid[:3]]["domain"].startswith(domain + " / "))
                 and (not category or self.questions[uid]["category"] == category)]
 
     @property
@@ -88,11 +95,14 @@ def read_package(path):
                 return json.loads(archive.read(root + name).decode("utf-8-sig"))
 
             manifest, data = load("manifest.json"), load("questions.json")
-            check(manifest["version"] == data["version"] == "1.0", "仅支持 Bench Lite v1.0")
+            version = manifest["version"]
+            check(version == data["version"] and version in DOCUMENT_COUNTS, "数据包版本不支持或不一致")
+            count = DOCUMENT_COUNTS[version]
             docs, texts, hashes = {}, {}, set()
             for d in manifest["documents"]:
                 key, name = d["id"], d["file"]
-                check(re.fullmatch(r"D(0[1-9]|1[0-9]|20)", key) and key not in docs, "文档编号无效或重复")
+                check(re.fullmatch(r"D[0-9]{2}", key) and 1 <= int(key[1:]) <= count and key not in docs,
+                      "文档编号无效或重复")
                 check(re.fullmatch(r'documents/' + key + r'-[^/<>:"|?*\\\x00-\x1f]{1,120}\.md', name),
                       f"{key} 正文路径无效")
                 for k in ("domain", "title", "source_url", "author", "license", "license_url"):
@@ -106,11 +116,11 @@ def read_package(path):
                 text = content.decode("utf-8")
                 check(text.strip() and not text.startswith("\ufeff") and "\r" not in text, f"{key} 正文或换行无效")
                 docs[key], texts[key] = d, text
-            check(len(docs) == 20, "需要 20 篇文档")
+            check(len(docs) == count, f"需要 {count} 篇文档")
             labels = load("labels.json") if root + "labels.json" in names else None
             check(root + "labels.json" not in names or isinstance(labels, dict),
                   "labels.json 应为题号到片段标注的映射")
-            package = Package(raw, docs, texts, {}, load("subsets.json"), labels)
+            package = Package(raw, docs, texts, {}, load("subsets.json"), labels, version)
             validate_questions(package, data["questions"])
             return package
     except (BadZipFile, CompressionError, RuntimeError, KeyError, TypeError, IndexError,
@@ -144,13 +154,15 @@ def validate_questions(pkg, questions):
         check(any(e["document"] == doc for e in refs) and max(e["relevance"] for e in refs) >= 2,
               f"{uid} 缺少主文档证据或有效等级")
         pkg.questions[uid] = q
-    check(len(pkg.questions) == 200 and (pkg.labels is None or set(pkg.labels) == set(pkg.questions)),
-          "需要 200 题及对应标注")
-    expected = {"quick_20": set(), "standard_100": set(), "full_200": set(pkg.questions)}
+    total = len(pkg.docs) * 10
+    check(len(pkg.questions) == total and (pkg.labels is None or set(pkg.labels) == set(pkg.questions)),
+          f"需要 {total} 题及对应标注")
+    quick, standard, full = pkg.sizes
+    expected = {quick: set(), standard: set(), full: set(pkg.questions)}
     for doc in pkg.docs:
         letter = "S" if int(doc[1:]) % 2 else "K"
-        expected["quick_20"].add(f"{doc}-{letter}01")
-        expected["standard_100"].update(f"{doc}-{code}" for code in ("S01", "S02", "K01", "K02", letter+"03"))
+        expected[quick].add(f"{doc}-{letter}01")
+        expected[standard].update(f"{doc}-{code}" for code in ("S01", "S02", "K01", "K02", letter+"03"))
     for size, ids in expected.items():
         chosen = pkg.subsets[size]
         check(isinstance(chosen, list) and len(chosen) == len(ids) and set(chosen) == ids, f"{size} 子集不符")
@@ -198,17 +210,24 @@ def install(store, config, pkg, size, domain, category, stop, progress):
             if stop.is_set():
                 return None
             fingerprint = doc["sha256"]
-            progress(i, 20, ("核对" if fingerprint in existing else "索引") + " · " + key)
+            progress(i, len(pkg.docs), ("核对" if fingerprint in existing else "索引") + " · " + key)
             if fingerprint not in existing:
                 path = Path(tmp) / Path(doc["file"]).name
                 path.write_bytes(pkg.texts[key].encode())
+                def on_progress(text):
+                    if stop.is_set():
+                        raise WorkspaceError("已取消加载")
+                    progress(i, len(pkg.docs), f"{key} · {text}")
+                workspace.progress = on_progress
                 report = workspace.import_files([path])
+                if stop.is_set():
+                    return None
                 check(not report.errors, "、".join(report.errors))
             chunks[key] = workspace.chunks(fingerprint)
             check(chunks[key], f"{key} 未生成有效片段")
     counts = catalog(workspace)
     check(set(counts) == {d["sha256"] for d in pkg.docs.values()}, "基准索引包含额外文档，已停止加载")
-    progress(20, 20, "核验 200 道题的证据")
+    progress(len(pkg.docs), len(pkg.docs), f"核验 {len(pkg.questions)} 道题的证据")
     aligned = pkg.align(chunks)
     rows = [aligned[uid] for uid in ids]
     meta = dict(version=pkg.version, corpus=corpus, catalog=counts, settings=SETTINGS,
@@ -223,5 +242,5 @@ def install(store, config, pkg, size, domain, category, stop, progress):
         archive = Path(tmp) / "latest.zip"
         archive.write_bytes(pkg.raw)
         archive.replace(base / "latest.zip")
-    name = " · ".join(filter(None, (SIZES[size], domain.split(" / ")[-1][:48], category, "Bench Lite v" + pkg.version)))
+    name = " · ".join(filter(None, (pkg.sizes[size], domain.split(" / ")[-1][:48], category, "Bench Lite v" + pkg.version)))
     return store.create(name, rows, benchmark=meta, previous=previous)

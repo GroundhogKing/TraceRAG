@@ -14,7 +14,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QApplication
 from rag_studio.engine import AppConfig, Workspace, WorkspaceError
-from rag_studio.evaluation.benchmark import BUNDLED, SIZES, read_package, install, isolated, cache
+from rag_studio.evaluation.benchmark import BUNDLED, LEGACY, read_package, install, isolated, cache
 from rag_studio.evaluation.benchmark_ui import Picker
 from rag_studio.evaluation.experiment_ui import Setup
 from rag_studio.evaluation.experiments import run_experiment, report
@@ -75,19 +75,27 @@ class BenchTests(unittest.TestCase):
         self.config = AppConfig()
         fixture(self.zip)
 
-    @unittest.skipUnless(BUNDLED.is_file(), "未随项目分发 Bench Lite")
-    def test_bundled_kubernetes_snapshot(self):
+    def test_bundled_snapshot(self):
         pkg = read_package(BUNDLED)
-        self.assertEqual(len(pkg.select("full_200", "Kubernetes / cluster-administration")), 20)
-        key = install(self.store, self.config, pkg, "full_200", "", "", Event(), Mock())
+        old = read_package(LEGACY)
+        self.assertNotEqual(pkg.corpus, old.corpus)
+        self.assertEqual([len(pkg.select(s)) for s in pkg.sizes], [40, 200, 400])
+        self.assertEqual(pkg.select("full_400", "Kubernetes"), old.select("full_200"))
+        self.assertEqual(len(pkg.select("full_400", "Kubernetes / cluster-administration")), 20)
+        self.assertEqual(len(pkg.select("standard_200", "深度学习", "语义理解")), 25)
+        self.assertEqual(sum(len(v) for v in pkg.labels.values()), 580)
+        # Use real parsing, Chroma and SQLite without running 1,188 embedding inferences.
+        with patch("rag_studio.engine.SemanticEmbeddings") as model:
+            model.return_value.embed_documents.side_effect = lambda texts: [[1., 0.]] * len(texts)
+            key = install(self.store, self.config, pkg, "full_400", "", "", Event(), Mock())
         rows = {q["id"]: q for q in self.store.snapshot(key)["questions"]}
         ws = isolated(self.store, self.config, pkg.corpus)
         chunks = {(doc, c.chunk): c for doc, d in pkg.docs.items() for c in ws.chunks(d["sha256"])}
-        self.assertEqual(len(chunks), 140)
+        self.assertEqual(len(chunks), 1188)
         with ZipFile(BUNDLED) as z:
             self.assertIsNone(z.testzip())
             root = BUNDLED.stem + "/"
-            for size in SIZES:
+            for size in pkg.sizes:
                 data = json.loads(z.read(root + "datasets/" + size + ".json"))
                 self.assertEqual(data["version"], 2)
                 self.assertEqual(data["questions"], [rows[uid] for uid in pkg.select(size)])
@@ -97,6 +105,11 @@ class BenchTests(unittest.TestCase):
                 self.assertEqual((c.document_id, c.name, c.text, c.page, c.position),
                                  tuple(record[k] for k in ("document_id", "document", "text", "page", "position")))
             self.assertFalse(chunks)
+        exp = run_experiment(Workspace(self.config, self.root / "user"), self.store, key, "完整",
+                             ["纯 BM25"], [5], False, Event(), Mock())
+        info, cfg, _ = report(self.store, exp)
+        self.assertEqual(info["status"], "已完成")
+        self.assertEqual(len(cfg["questions"]), 400)
 
     def test_validation(self):
         pkg = read_package(self.zip)
@@ -179,14 +192,25 @@ class BenchTests(unittest.TestCase):
         custom = self.store.create("自定义")
         page.reload(custom)
 
+        picker = Picker(page)
+        picker.show()
+        picker.buttons["full_400"].click()
+        app.processEvents()
+        self.assertIn("400 题", picker.count.text())
+        if os.getenv("EVAL_PREVIEW"):
+            picker.grab().save(str(Path(os.environ["EVAL_PREVIEW"]) / "benchmark.png"))
+        picker.switch.click()
+        self.assertEqual(picker.size, "quick_20")
+        picker.switch.click()
+        self.assertEqual(picker.size, "quick_40")
+        picker.close()
+
         def accept():
             dialog = app.activeModalWidget()
             if isinstance(dialog, Picker):
                 dialog.buttons["standard_100"].click()
                 dialog.domain.setCurrentIndex(1)
                 dialog.category.setCurrentIndex(1)
-                if os.getenv("EVAL_PREVIEW"):
-                    dialog.grab().save(str(Path(os.environ["EVAL_PREVIEW"]) / "benchmark.png"))
                 dialog.accept()
 
         with patch("rag_studio.evaluation.benchmark_ui.BUNDLED", self.zip), patch.object(win, "show_notice") as notice:

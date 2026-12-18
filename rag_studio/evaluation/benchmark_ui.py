@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QDialog, QFileDialog, QHBoxLayout, QProgressDialog, QVBoxLayout
 
 from ..widgets import label
-from .benchmark import BUNDLED, SIZES, cache, install, read_package
+from .benchmark import BUNDLED, LEGACY, cache, install, read_package
 from .editor import card, command, editor, selector
 from .storage import CATEGORIES
 
@@ -38,9 +38,9 @@ class Picker(QDialog):
     def __init__(self, page):
         super().__init__(page)
         self.setWindowTitle("内置数据集")
-        self.resize(640, 380)
+        self.resize(720, 436)
         self.pkg = None
-        self.size = "quick_20"
+        self.size = None
         box = QVBoxLayout(self)
         box.setContentsMargins(22, 20, 22, 20)
         box.setSpacing(14)
@@ -55,14 +55,9 @@ class Picker(QDialog):
         box.addLayout(area, 1)
         col = card(area)
         col.addWidget(label("选择题量", "subhead"))
-        row = QHBoxLayout()
+        self.presets = QHBoxLayout()
         self.buttons = {}
-        for key, title in SIZES.items():
-            btn = command(title, lambda k=key: self.choose(k), "choice")
-            btn.setCheckable(True)
-            self.buttons[key] = btn
-            row.addWidget(btn)
-        col.addLayout(row)
+        col.addLayout(self.presets)
         filters = QHBoxLayout()
         self.domain = selector("主文档领域", "library")
         self.category = selector("题目类型", "sliders")
@@ -75,17 +70,23 @@ class Picker(QDialog):
         col.addLayout(filters)
         self.count = label("", "notice", True)
         col.addWidget(self.count)
-        box.addWidget(label("所有题量共用 20 篇独立文档，不读取个人资料库。首次加载会建立本地索引。", "fine", True))
+        self.scope = label("", "fine", True)
+        box.addWidget(self.scope)
         actions = QHBoxLayout()
         actions.addWidget(command("选择 ZIP 数据包", self.browse, "", "upload"))
+        if LEGACY.is_file() and BUNDLED.is_file():
+            self.switch = command("切换版本", self.switch_package, "quiet")
+            actions.addWidget(self.switch)
         actions.addStretch()
         actions.addWidget(command("取消", self.reject))
         self.start = command("加载数据集", self.accept, "primary")
         actions.addWidget(self.start)
         box.addLayout(actions)
-        self.choose(self.size)
         last = cache(page.store) / "latest.zip"
-        self.open_package(next((p for p in (BUNDLED, last) if p.is_file()), None))
+        self.open_package(next((p for p in (BUNDLED, last, LEGACY) if p.is_file()), None))
+
+    def switch_package(self):
+        self.open_package(LEGACY if self.path == BUNDLED else BUNDLED)
 
     def browse(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择 Bench Lite 数据包", "", "Bench Lite (*.zip)")
@@ -93,24 +94,45 @@ class Picker(QDialog):
             self.open_package(Path(path))
 
     def open_package(self, path):
+        self.path = path
+        if hasattr(self, "switch"):
+            self.switch.setText("切换至旧版 v1.0" if path == BUNDLED else "切换至合并版 v2.0")
         self.pkg = None
+        self.scope.clear()
+        for btn in self.buttons.values():
+            self.presets.removeWidget(btn)
+            btn.hide()
+            btn.deleteLater()
+        self.buttons.clear()
         self.domain.clear()
         self.domain.addItem("全部领域", "")
-        self.info.setText("尚未找到数据包。请选择 TraceRAG-Bench-Lite-v1.0.zip，无需解压。")
+        self.info.setText(f"尚未找到数据包。请选择 {BUNDLED.name}，无需解压。")
         if path:
             try:
-                self.pkg = read_package(path)
+                pkg = read_package(path)
             except (ValueError, OSError) as exc:
                 self.info.setText(f"无法加载数据包 · {str(exc)[:150]}")
             else:
-                domains = sorted({d["domain"] for d in self.pkg.docs.values()})
+                for key, title in pkg.sizes.items():
+                    btn = command(title, lambda k=key: self.choose(k), "choice")
+                    btn.setCheckable(True)
+                    self.buttons[key] = btn
+                    self.presets.addWidget(btn)
+                domains = sorted({d["domain"] for d in pkg.docs.values()})
                 prefix = domains[0].partition(" / ")[0] + " / "
                 if not all(domain.startswith(prefix) for domain in domains):
                     prefix = ""
+                    for group in sorted({d.split(" / ")[0] for d in domains if " / " in d}):
+                        self.domain.addItem(group + "（全部子领域）", group)
                 for domain in domains:
                     self.domain.addItem(domain.removeprefix(prefix), domain)
-                self.info.setText(f"{prefix}v{self.pkg.version}   ·   20 篇文档   ·   {len(domains)} 个领域"
-                                  "   ·   语义理解与关键词匹配各 100 题")
+                self.category.setCurrentIndex(0)
+                self.pkg = pkg
+                self.info.setText(f"{prefix}v{pkg.version}   ·   {len(pkg.docs)} 篇文档   ·   {len(domains)} 个领域"
+                                  f"   ·   {len(pkg.questions)} 题   ·   {sum(len(q['evidence']) for q in pkg.questions.values())} 条证据")
+                self.scope.setText(f"筛选只改变题目。检索始终覆盖本包全部 {len(pkg.docs)} 篇文档，不读取个人资料库。"
+                                   "首次加载需建立索引，取消后可复用已完成的文档。")
+                self.choose(next(iter(self.buttons)))
         for widget in (*self.buttons.values(), self.domain, self.category, self.sources):
             widget.setEnabled(bool(self.pkg))
         self.refresh()
@@ -125,7 +147,9 @@ class Picker(QDialog):
         self.selection = (self.size, self.domain.currentData(), self.category.currentData())
         ids = self.pkg.select(*self.selection) if self.pkg else []
         self.start.setEnabled(bool(ids))
-        self.count.setText(f"已选 {len(ids)} 题   ·   覆盖 {len({q[:3] for q in ids})} 篇主文档"
+        semantic = sum(uid[4] == "S" for uid in ids)
+        self.count.setText(f"已选 {len(ids)} 题   ·   语义理解 {semantic}   ·   关键词匹配 {len(ids)-semantic}"
+                           f"   ·   覆盖 {len({q[:3] for q in ids})} 篇主文档"
                            if self.pkg else "加载数据包后可按领域和题目类型筛选。")
 
     def show_sources(self):
@@ -153,7 +177,7 @@ def launch_benchmark(page, transfer):
     if not accepted:
         return
     host = page.host
-    progress = IndexProgress("正在准备独立索引…", "取消加载", 0, 20, host)
+    progress = IndexProgress("正在准备独立索引…", "取消加载", 0, len(pkg.docs), host)
     progress.setWindowTitle("加载内置数据集")
     progress.setWindowModality(Qt.WindowModality.WindowModal)
     progress.setMinimumWidth(400)
