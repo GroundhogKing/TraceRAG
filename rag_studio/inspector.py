@@ -1,17 +1,23 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout, QProgressBar
-from .widgets import Stepper, label, panel, button, scroll_column
-from .retrieval import Options, PRESETS, display_steps
+from .widgets import Stepper, help_icon, label, panel, button, scroll_column
+from .retrieval import Options, METHODS, PRESETS, display_steps
 
 FEATURES = (
-    ("查询改写", "结合上文补全追问，适合「那它呢？」这类省略主语的问题。"),
-    ("多查询检索", "最多检索四种表述，扩大覆盖范围，可能增加耗时和无关结果。"),
-    ("重排序", "由本地 BGE 模型复核候选片段的相关性，会增加 CPU 开销。"),
+    ("查询改写", "结合上文补全追问中的指代，让检索时的含义更明确。\n"
+                 "例如，刚问过备份策略，再问「它保留多久？」时，\n"
+                 "可改写为「备份文件保留多久？」。不改变你发出的原问题。"),
+    ("多查询检索", "用不同说法或子问题分别检索，含主查询最多 4 条。\n"
+                   "例如「如何提高速度和降低费用」可拆成性能、成本两问。\n"
+                   "按各次排名合并去重，能扩大覆盖范围，也可能增加耗时。"),
+    ("重排序", "本地 BGE 模型把主查询与最多 20 个候选片段逐一比较。\n"
+               "按相关性重新排序并过滤低分片段，最终数量可能少于上限。\n"
+               "适合关键词相近但含义不同的资料，会增加 CPU 耗时。"),
 )
 
 
 PRESET_HINTS = {
-    "快速": "仅使用混合检索，关闭查询改写、多查询检索和重排序。",
+    "快速": "关闭查询改写、多查询检索和重排序。",
     "均衡": "开启查询改写和重排序，适合日常问答和连续追问。",
     "深度": "开启全部三项优化，适合需要从多个角度查找资料的问题。",
 }
@@ -26,7 +32,18 @@ class SettingsDialog(QDialog):
         box.setContentsMargins(24, 22, 24, 22)
         box.setSpacing(13)
         box.addWidget(label("检索策略", "title"))
-        box.addWidget(label("始终启用语义检索与 BM25，通过 RRF 合并两路结果。", "muted"))
+        self.methods = {}
+        methods = QHBoxLayout()
+        for key, name in METHODS.items():
+            choice = button(name, role="choice")
+            choice.setCheckable(True)
+            choice.clicked.connect(lambda _, k=key: self.select_method(k))
+            self.methods[key] = choice
+            methods.addWidget(choice)
+        box.addLayout(methods)
+        self.method = options.method
+        self.methods[self.method].setChecked(True)
+        box.addWidget(label("切换到单路检索时关闭全部优化，可按需重新开启。", "muted"))
         row = QHBoxLayout()
         self.presets = {}
         for name, values in PRESETS.items():
@@ -44,16 +61,11 @@ class SettingsDialog(QDialog):
             row = QHBoxLayout(card)
             row.setContentsMargins(15, 13, 15, 13)
             title = label(name, "subhead")
-            help_icon = label("?", "featureHelp")
-            help_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            help_icon.setFixedSize(18, 18)
-            help_icon.setCursor(Qt.CursorShape.WhatsThisCursor)
-            help_icon.setAccessibleName(f"{name}说明")
             row.addWidget(title)
-            row.addWidget(help_icon)
+            row.addWidget(help_icon(name, hint))
             row.addStretch(1)
             flag = button("", role="choice")
-            for widget in (card, title, help_icon, flag):
+            for widget in (card, title, flag):
                 widget.setToolTip(hint)
                 widget.setToolTipDuration(10000)
             flag.setAccessibleDescription(hint)
@@ -81,13 +93,20 @@ class SettingsDialog(QDialog):
         box.addLayout(actions)
         self.apply((options.rewrite, options.multi, options.rerank))
 
+    def select_method(self, key):
+        if self.method != key and key != "hybrid":
+            self.apply(PRESETS["快速"])
+        self.method = key
+        for method, btn in self.methods.items():
+            btn.setChecked(method == key)
+
     def apply(self, values):
         for flag, value in zip(self.flags, values):
             flag.setChecked(value)
         self.sync()
 
     def options(self):
-        return Options(*(f.isChecked() for f in self.flags), self.count.value())
+        return Options(*(f.isChecked() for f in self.flags), self.count.value(), self.method)
 
     def sync(self):
         name = self.options().preset
@@ -116,7 +135,8 @@ class TraceDialog(QDialog):
         if prompt and prompt["mode"] == "free":
             box.addWidget(label("自由问答 · 跳过检索", "notice"))
         else:
-            box.addWidget(label(f"{trace['preset']}   /   {' · '.join(flags) or '仅混合检索'}   /   Top {cfg['k']}", "notice"))
+            method = METHODS[cfg.get("method", "hybrid")]
+            box.addWidget(label(f"{method}   /   {' · '.join(flags) or '无优化'}   /   Top {cfg['k']}", "notice"))
         area, items = scroll_column()
         items.setContentsMargins(0, 4, 10, 6)
         items.setSpacing(10)
@@ -157,10 +177,12 @@ class TraceDialog(QDialog):
             items.addWidget(toggle)
             items.addWidget(snapshot)
         if trace["ranks"]:
-            items.addWidget(label("入选片段  ·  融合排名 → 最终排名", "subhead"))
+            initial = "融合排名" if trace["ranks"][0]["rrf"] is not None else "初始排名"
+            items.addWidget(label(f"入选片段  ·  {initial} → 最终排名", "subhead"))
             for i, hit in enumerate(trace["ranks"], 1):
                 score = f"    BGE {hit['score']:.2f}" if hit["score"] is not None else ""
-                items.addWidget(label(f"#{hit['before']} → #{i}    {hit['name']} · 片段 {hit['chunk']}    RRF {hit['rrf']:.5f}{score}", "fine", True))
+                rrf = f"    RRF {hit['rrf']:.5f}" if hit["rrf"] is not None else ""
+                items.addWidget(label(f"#{hit['before']} → #{i}    {hit['name']} · 片段 {hit['chunk']}{rrf}{score}", "fine", True))
         close = button("完成", role="primary")
         close.clicked.connect(self.accept)
         box.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)

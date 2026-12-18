@@ -35,6 +35,10 @@ def icon(name: str, color: str = ACCENT, size: int = 18) -> QIcon:
         line((4, 5), (20, 5), (20, 16), (10, 16), (5, 20), (5, 16), (4, 16), (4, 5))
         line((8, 9), (16, 9))
         line((8, 12), (13, 12))
+    elif name == "evaluation":
+        line((4, 4), (4, 20), (21, 20))
+        for x, y in ((9, 12), (14, 6), (19, 9)):
+            line((x, y), (x, 16))
     elif name == "library":
         painter.drawRoundedRect(QRectF(4, 5, 5, 14), 1, 1)
         painter.drawRoundedRect(QRectF(10, 5, 5, 14), 1, 1)
@@ -77,6 +81,18 @@ def label(text: str, role: str = "", wrap: bool = False) -> QLabel:
     widget.setWordWrap(wrap)
     widget.setObjectName(role)
     return widget
+
+
+def help_icon(name: str, hint: str) -> QLabel:
+    icon = label("?", "featureHelp")
+    icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    icon.setFixedSize(18, 18)
+    icon.setCursor(Qt.CursorShape.WhatsThisCursor)
+    icon.setAccessibleName(f"{name}说明")
+    icon.setAccessibleDescription(hint)
+    icon.setToolTip(hint)
+    icon.setToolTipDuration(10000)
+    return icon
 
 
 def button(text: str, name: str = "", role: str = "", hint: str = "") -> QPushButton:

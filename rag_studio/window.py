@@ -22,6 +22,7 @@ from .provider_dialog import ProviderDialog
 from .parsing import SUPPORTED_TYPES, IMAGES
 from .report_dialog import ParseReport, show_image
 from dataclasses import replace
+from .evaluation.page import EvaluationPage
 from .engine import Answer, ImportReport, LibraryEntry, SAMPLE, Source, Workspace, WorkspaceError
 from .widgets import SelectBox, AnswerView, QuestionEdit, button, clear_widgets, icon, label, panel, scroll_column, symbol
 
@@ -97,6 +98,9 @@ class StudioWindow(QMainWindow, ConversationPanel):
         self.pages = QStackedWidget()
         self.pages.addWidget(self.build_chat())
         self.pages.addWidget(self.build_library())
+        self.evaluation = EvaluationPage(self)
+        self.pages.addWidget(self.evaluation)
+        self.controls.append(self.evaluation)
         work_layout.addWidget(self.pages, 1)
         layout.addWidget(work_area, 1)
         self.open_chat()
@@ -138,7 +142,9 @@ class StudioWindow(QMainWindow, ConversationPanel):
         column.addWidget(section)
         self.chat_nav = button("知识问答", "chat", "nav")
         self.library_nav = button("资料库", "library", "nav")
-        for widget, callback in [(self.chat_nav, self.open_chat), (self.library_nav, self.open_library)]:
+        self.eval_nav = button("测试中心", "evaluation", "nav")
+        for widget, callback in [(self.chat_nav, self.open_chat), (self.library_nav, self.open_library),
+                                 (self.eval_nav, self.open_evaluation)]:
             widget.setCheckable(True)
             widget.clicked.connect(callback)
             column.addWidget(widget)
@@ -266,7 +272,7 @@ class StudioWindow(QMainWindow, ConversationPanel):
         self.scope.currentIndexChanged.connect(lambda: self.scope.setToolTip(self.scope.currentText()))
         self.controls.append(self.scope)
         tools.addWidget(self.scope)
-        self.strategy = self.action(self.options.preset + "检索", "sliders", "tag", self.retrieval_settings, "检索设置")
+        self.strategy = self.action(self.options.title, "sliders", "tag", self.retrieval_settings, "检索设置")
         tools.addWidget(self.strategy)
         self.template_button = self.action("", "spark", "tag", self.prompt_settings)
         tools.addWidget(self.template_button)
@@ -320,6 +326,7 @@ class StudioWindow(QMainWindow, ConversationPanel):
         return wrapper
 
     def open_chat(self):
+        self.eval_nav.setChecked(False)
         self.pages.setCurrentIndex(0)
         self.chat_nav.setChecked(True)
         self.library_nav.setChecked(False)
@@ -327,10 +334,19 @@ class StudioWindow(QMainWindow, ConversationPanel):
         self.manage.setVisible(self.chat_id is not None)
 
     def open_library(self):
+        self.eval_nav.setChecked(False)
         self.pages.setCurrentIndex(1)
         self.chat_nav.setChecked(False)
         self.library_nav.setChecked(True)
         self.breadcrumb.setText("资料库")
+        self.manage.hide()
+
+    def open_evaluation(self):
+        self.pages.setCurrentWidget(self.evaluation)
+        self.eval_nav.setChecked(True)
+        self.chat_nav.setChecked(False)
+        self.library_nav.setChecked(False)
+        self.breadcrumb.setText("测试中心")
         self.manage.hide()
 
     def new_chat(self):
@@ -741,7 +757,7 @@ class StudioWindow(QMainWindow, ConversationPanel):
                 self.show_notice("保存失败", "请检查磁盘空间和访问权限。")
                 return
             self.options = dialog.options()
-            self.strategy.setText(self.options.preset + "检索")
+            self.strategy.setText(self.options.title)
             self.update_mode()
 
     def prompt_settings(self):

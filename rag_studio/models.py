@@ -5,6 +5,10 @@ import numpy as np
 from langchain_core.embeddings import Embeddings
 
 
+EMBEDDING_MODEL = "bge-small-zh-v1.5"
+RERANKER_MODEL = "bge-reranker-base"
+
+
 class Encoder:
     def __init__(self, name):
         from tokenizers import Tokenizer
@@ -41,7 +45,7 @@ def encoder(name):
 class SemanticEmbeddings(Embeddings):
     def embed_documents(self, texts):
         vectors = []
-        for hidden in encoder("bge-small-zh-v1.5").run(texts):
+        for hidden in encoder(EMBEDDING_MODEL).run(texts):
             cls = hidden[:, 0, :]
             vectors.extend((cls / np.linalg.norm(cls, axis=1, keepdims=True)).tolist())
         return vectors
@@ -52,5 +56,5 @@ class SemanticEmbeddings(Embeddings):
 
 def rerank(question, texts):
     pairs = [(question[:300], text) for text in texts]
-    return [float(x) for batch in encoder("bge-reranker-base").run(pairs) for x in batch[:, 0]]
+    return [float(x) for batch in encoder(RERANKER_MODEL).run(pairs) for x in batch[:, 0]]
 

@@ -8,6 +8,7 @@ from time import perf_counter
 
 from .models import rerank
 
+METHODS = {"hybrid": "混合检索", "dense": "向量检索", "bm25": "BM25 检索"}
 PRESETS = {"快速": (False, False, False), "均衡": (True, False, True), "深度": (True, True, True)}
 
 
@@ -17,6 +18,15 @@ class Options:
     multi: bool = False
     rerank: bool = True
     k: int = 5
+    method: str = "hybrid"
+
+    def __post_init__(self):
+        if self.method not in METHODS:
+            raise ValueError("未知检索方式")
+
+    @property
+    def title(self):
+        return self.preset + "检索" if self.method == "hybrid" else METHODS[self.method]
 
     @property
     def preset(self):
@@ -147,7 +157,7 @@ def display_steps(trace):
     return steps
 
 
-def retrieve(workspace, question, scope, history, options, use_llm):
+def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=None):
     from .engine import Source
     start = last = perf_counter()
     trace = dict(options=asdict(options), preset=options.preset, question=question, steps=[])
@@ -159,53 +169,71 @@ def retrieve(workspace, question, scope, history, options, use_llm):
         last = now
 
     where = {"document_id": scope} if scope else None
-    if workspace.sparse is None or workspace.sparse[0] != scope:
-        workspace.sparse = scope, BM25(workspace.store.get(where=where, include=["documents", "metadatas"]))
-    corpus = workspace.sparse[1]
-    trace["scope"] = next(iter(corpus.docs.values()))[0]["name"] if scope and corpus.docs else "全部资料"
-    if not corpus.docs or not question.strip():
+    method = options.method
+    stage = "混合检索与 RRF 融合" if method == "hybrid" else METHODS[method]
+    docs = {}
+    if method == "dense":
+        sample = workspace.store.get(where=where, limit=1, include=["metadatas"])["metadatas"]
+        first = sample[0] if sample else None
+    else:
+        if workspace.sparse is None or workspace.sparse[0] != scope:
+            records = workspace.store.get(where=where, include=["documents", "metadatas"])
+            workspace.sparse = scope, BM25(records)
+        corpus = workspace.sparse[1]
+        docs = corpus.docs
+        first = next(iter(docs.values()))[0] if docs else None
+    trace["scope"] = first["name"] if scope and first else "全部资料"
+    if not first or not question.strip():
         trace.update(queries=[], dense=0, sparse=0, unique=0, ranks=[])
         trace["steps"].extend(query_steps(trace, "", None))
-        step("混合检索与 RRF 融合", "无可检索资料")
+        step(stage, "无可检索资料")
         step("重排序", "无候选片段")
         return [], trace, start, last
     plan_start = perf_counter()
-    queries, method = plan(workspace, question, history, options, use_llm)
+    queries, planner = prepared or plan(workspace, question, history, options, use_llm)
     trace["queries"] = queries
     last = perf_counter()
-    trace["steps"].extend(query_steps(trace, method, round((last - plan_start) * 1000, 2)))
+    trace["steps"].extend(query_steps(trace, planner, round((last - plan_start) * 1000, 2)))
+    fusion = method == "hybrid" or len(queries) > 1
     scores = Counter()
     dense_count = sparse_count = 0
     for query in queries:
         dense = []
-        for doc, distance in workspace.store.similarity_search_with_score(query, k=12, filter=where):
-            meta = doc.metadata
-            if 1 - distance >= 0.40:
-                dense.append((meta["document_id"], meta["chunk"]))
-        sparse = corpus.search(query, 12)
+        if method != "bm25":
+            for doc, distance in workspace.store.similarity_search_with_score(query, k=12, filter=where):
+                meta = doc.metadata
+                if 1 - distance >= 0.40:
+                    key = meta["document_id"], meta["chunk"]
+                    dense.append(key)
+                    if method == "dense":
+                        docs[key] = meta, doc.page_content
+        sparse = corpus.search(query, 12) if method != "dense" else []
         dense_count += len(dense)
         sparse_count += len(sparse)
         for hits in (dense, sparse):
             for rank, key in enumerate(hits, 1):
-                if key in corpus.docs:
-                    scores[key] += 1 / (60 + rank)
+                if key in docs:
+                    scores[key] += 1 / (60 + rank) if fusion else 1
     trace.update(dense=dense_count, sparse=sparse_count, unique=len(scores))
-    step("混合检索与 RRF 融合", f"语义 {dense_count} 条  ·  BM25 {sparse_count} 条  →  去重后 {len(scores)} 条")
+    detail = f"语义 {dense_count} 条  ·  BM25 {sparse_count} 条" if method == "hybrid" else f"命中 {dense_count + sparse_count} 条"
+    if method != "hybrid" and fusion:
+        stage += "与多查询 RRF 融合"
+    step(stage, f"{detail}  →  去重后 {len(scores)} 条")
     candidates = [key for key, _ in scores.most_common(20)]
     ranked = candidates
     logits = {}
     if options.rerank and candidates:
-        logits = dict(zip(candidates, rerank(queries[0], [corpus.docs[c][0]["name"] + "\n" + corpus.docs[c][1] for c in candidates])))
+        logits = dict(zip(candidates, rerank(queries[0], [docs[c][0]["name"] + "\n" + docs[c][1] for c in candidates])))
         ranked = sorted((c for c in candidates if logits[c] >= -4), key=logits.get, reverse=True)
     selected = ranked[:options.k]
-    detail = ("BGE 交叉编码器" if candidates else "无候选片段") if options.rerank else "关闭，沿用 RRF 顺序"
+    detail = ("BGE 交叉编码器" if candidates else "无候选片段") if options.rerank else "关闭，沿用初始排名"
     step("重排序", f"{detail}  ·  {len(candidates)} 个候选  →  选取 {len(selected)} 个")
     sources = []
     trace["ranks"] = []
     for key in selected:
-        meta, body = corpus.docs[key]
+        meta, body = docs[key]
         sources.append(Source.from_record(meta, body))
         trace["ranks"].append(dict(name=meta["name"], chunk=meta["chunk"], before=candidates.index(key)+1,
-                                   rrf=round(scores[key], 5), score=round(logits[key], 3) if logits else None))
+                                   rrf=round(scores[key], 5) if fusion else None, score=round(logits[key], 3) if logits else None))
     return sources, trace, start, last
 

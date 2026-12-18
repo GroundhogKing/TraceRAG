@@ -17,6 +17,7 @@ from .retrieval import Options, retrieve
 from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
+CHUNK_SIZE, CHUNK_OVERLAP = 420, 60
 SAMPLE = ROOT / "README.md"
 MAX_FILE_BYTES = 20 * 1024 * 1024
 TOKENS = re.compile(r"[\u3400-\u9fff]+|[a-z0-9]+")
@@ -137,11 +138,14 @@ class Workspace:
                 errors.append(f"{path.name} · {detail}")
         return ImportReport(self.library(), added, duplicates, errors)
 
-    def report(self, doc):
+    def chunks(self, doc):
         records = self.store.get(where={"document_id": doc}, include=["documents", "metadatas"])
         chunks = sorted((Source.from_record(m, t) for m, t in zip(records["metadatas"], records["documents"])),
                         key=lambda c: c.chunk)
-        return self.archive.get(doc), chunks
+        return chunks
+
+    def report(self, doc):
+        return self.archive.get(doc), self.chunks(doc)
 
     def reparse(self, doc, vision=None, path=None):
         self.sparse = None
@@ -172,8 +176,8 @@ class Workspace:
         if self.progress:
             self.progress(f"正在切分 {len(parsed.blocks)} 个内容块…")
         splitter = RecursiveCharacterTextSplitter(
-            chunk_size=420,
-            chunk_overlap=60,
+            chunk_size=CHUNK_SIZE,
+            chunk_overlap=CHUNK_OVERLAP,
             separators=["\n## ", "\n\n", "\n", "。", "！", "？", ". ", " ", ""],
         )
         chunks = []

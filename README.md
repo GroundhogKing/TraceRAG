@@ -19,6 +19,10 @@ py -3.13 -m venv .venv
 
 首次安装需联网下载依赖和本地模型。之后可双击 `TraceRAG.cmd` 启动。
 
+## 运行检索测试
+
+打开「测试中心 → 内置数据集」，选择 20、100 或 200 题，加载后点击「新建检索测试」。内置 Kubernetes 文档使用独立索引，本地基线无需 API Key。[数据来源与质量报告](benchmarks/quality.md)
+
 ## 用 README.md 试问
 
 点击首页任一示例问题，程序会自动导入并检索本仓库的 `README.md`。本地检索无需 API Key。
