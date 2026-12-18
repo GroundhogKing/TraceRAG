@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
+from itertools import groupby
 from dataclasses import dataclass
 from functools import cached_property
 from hashlib import sha256
@@ -12,7 +13,7 @@ from .prompts import MODES, Template, system_prompt
 from pathlib import Path
 
 from .llm import AppConfig, WorkspaceError
-from .models import SemanticEmbeddings
+from .models import EMBEDDING_MODEL, SemanticEmbeddings
 from .retrieval import Options, retrieve
 from time import perf_counter
 
@@ -100,16 +101,36 @@ class Workspace:
 
         import chromadb
         client = chromadb.PersistentClient(path=str(self.index_dir), settings=Settings(anonymized_telemetry=False))
-        store = Chroma(client=client, collection_name="zhiyu_bge_zh_v1",
+        store = Chroma(client=client, collection_name="tracerag_bge_m3_v1",
                        embedding_function=SemanticEmbeddings(),
                        collection_configuration={"hnsw": {"space": "cosine"}})
-        marker = self.index_dir / "bge-migrated"
+        marker = self.index_dir / "bge-m3-v1-ready"
         if not marker.exists():
-            if any(c.name == "zhiyu_lexical_v1" for c in client.list_collections()):
-                old = client.get_collection("zhiyu_lexical_v1")
-                for offset in range(0, old.count(), 64):
-                    batch = old.get(limit=64, offset=offset, include=["documents", "metadatas"])
-                    store.add_texts(batch["documents"], metadatas=batch["metadatas"], ids=batch["ids"])
+            collections = {c.name for c in client.list_collections()}
+            # A completed small-model migration supersedes the original lexical index,
+            # even when the user has since removed every document.
+            legacy = "zhiyu_bge_zh_v1"
+            if "zhiyu_lexical_v1" in collections and not (self.index_dir / "bge-migrated").exists():
+                legacy = "zhiyu_lexical_v1"
+            if legacy in collections:
+                old = client.get_collection(legacy)
+                # Dynamic quantization depends on the batch. Preserve per-document
+                # chunk order and boundaries used by the normal import path.
+                records = old.get(include=["metadatas"])
+                rows = zip(records["ids"], records["metadatas"])
+                total, done = len(records["ids"]), 0
+                for _, group in groupby(rows, key=lambda row: row[1]["document_id"]):
+                    ordered = sorted(group, key=lambda row: row[1]["chunk"])
+                    for offset in range(0, len(ordered), 128):
+                        if self.progress:
+                            self.progress(f"正在用 {EMBEDDING_MODEL} 重建索引 · {done}/{total}")
+                        ids, metadata = zip(*ordered[offset:offset + 128])
+                        batch = old.get(ids=list(ids), include=["documents"])
+                        texts = dict(zip(batch["ids"], batch["documents"]))
+                        store.add_texts([texts[key] for key in ids], metadatas=list(metadata), ids=list(ids))
+                        done += len(ids)
+                if set(store.get(include=[])["ids"]) != set(records["ids"]):
+                    raise WorkspaceError("新索引片段编号不一致，已保留旧索引，请重试。")
             marker.touch()
         return store
 

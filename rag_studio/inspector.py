@@ -1,6 +1,7 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout, QProgressBar
 from .widgets import Stepper, help_icon, label, panel, button, scroll_column
+from .fusion_ui import FusionControls
 from .retrieval import Options, METHODS, PRESETS, display_steps
 
 FEATURES = (
@@ -30,7 +31,7 @@ class SettingsDialog(QDialog):
         self.setFixedWidth(520)
         box = QVBoxLayout(self)
         box.setContentsMargins(24, 22, 24, 22)
-        box.setSpacing(13)
+        box.setSpacing(9)
         box.addWidget(label("检索策略", "title"))
         self.methods = {}
         methods = QHBoxLayout()
@@ -59,7 +60,7 @@ class SettingsDialog(QDialog):
         for name, hint in FEATURES:
             card = panel("card")
             row = QHBoxLayout(card)
-            row.setContentsMargins(15, 13, 15, 13)
+            row.setContentsMargins(15, 8, 15, 8)
             title = label(name, "subhead")
             row.addWidget(title)
             row.addWidget(help_icon(name, hint))
@@ -76,6 +77,9 @@ class SettingsDialog(QDialog):
             self.flags.append(flag)
             row.addWidget(flag)
             box.addWidget(card)
+        self.fusion = FusionControls(options)
+        box.addWidget(self.fusion)
+        self.fusion.setVisible(self.method == "hybrid")
         row = QHBoxLayout()
         row.addWidget(label("最多返回片段数"), 1)
         self.count = Stepper(1, 8, options.k)
@@ -87,6 +91,7 @@ class SettingsDialog(QDialog):
         cancel = button("取消")
         cancel.clicked.connect(self.reject)
         save = button("保存设置", "sliders", "primary")
+        self.fusion.changed.connect(lambda: save.setEnabled(self.fusion.valid))
         save.clicked.connect(self.accept)
         actions.addWidget(cancel)
         actions.addWidget(save)
@@ -97,6 +102,10 @@ class SettingsDialog(QDialog):
         if self.method != key and key != "hybrid":
             self.apply(PRESETS["快速"])
         self.method = key
+        if not self.fusion.valid:
+            self.fusion.reset()
+        self.fusion.setVisible(key == "hybrid")
+        self.adjustSize()
         for method, btn in self.methods.items():
             btn.setChecked(method == key)
 
@@ -106,10 +115,10 @@ class SettingsDialog(QDialog):
         self.sync()
 
     def options(self):
-        return Options(*(f.isChecked() for f in self.flags), self.count.value(), self.method)
+        return Options(*(f.isChecked() for f in self.flags), self.count.value(), self.method, **self.fusion.values())
 
     def sync(self):
-        name = self.options().preset
+        name = Options(*(flag.isChecked() for flag in self.flags)).preset
         for flag in self.flags:
             flag.setText("开启" if flag.isChecked() else "关闭")
         for preset, btn in self.presets.items():

@@ -156,7 +156,19 @@ class ExperimentTests(unittest.TestCase):
             self.store.save(self.key, dict(question=question, category="关键词匹配",
                                            evidence=[annotation(src, 3)]))
         page.reload(self.key)
+        from rag_studio.retrieval import Options
+        win.options = Options(bm25_weight=2, rrf_c=10)
         setup = Setup(page)
+        self.assertEqual(setup.fusion.bm25.value(), 2)
+        self.assertIn("2 / (10 + BM25", setup.fusion.formula.text())
+        setup.choose(2)
+        self.assertFalse(setup.fusion.isEnabled())
+        setup.choose(3)
+        setup.fusion.dense.setValue(0)
+        setup.fusion.bm25.setValue(0)
+        self.assertFalse(setup.start.isEnabled())
+        setup.fusion.reset()
+        self.assertEqual(win.options.rrf_c, 10)
         setup.show()
         setup.choose(10)
         snapshot(setup, "experiment_setup")
@@ -170,6 +182,8 @@ class ExperimentTests(unittest.TestCase):
             active = app.activeModalWidget()
             if isinstance(active, Setup):
                 active.choose(10)
+                active.fusion.constant.setValue(8)
+                active.fusion.dense.setValue(.75)
                 active.start.click()
             elif active:
                 active.reject()
@@ -197,6 +211,11 @@ class ExperimentTests(unittest.TestCase):
         key = history(self.store)[0]["id"]
         view = Results(page, key)
         view.show()
+        self.assertEqual(view.config["strategies"]["混合"]["rrf_c"], 8)
+        self.assertEqual(view.config["strategies"]["混合 + 重排"]["dense_weight"], .75)
+        self.assertEqual(view.config["strategies"]["纯 BM25"]["rrf_c"], 60)
+        self.assertEqual(win.options.rrf_c, 10)
+        self.assertIn("C = 8", view.status.text())
         snapshot(view, "experiment_results")
         self.assertEqual(view.table.rowCount(), 10)
         header = view.table.horizontalHeader()

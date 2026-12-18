@@ -63,7 +63,7 @@ QLabel#featureHelp:hover { color: white; background: #6954c8; }
 QToolTip { color: #27213e; background: #f6f2ff; border: 1px solid #dcd2fb; padding: 5px; }
 """
 STYLESHEET += """
-QLineEdit, QComboBox, QSpinBox {
+QLineEdit, QComboBox, QAbstractSpinBox {
     background: #fff; border: 1px solid #e1e1ee; border-radius: 8px;
     padding: 7px 9px; font-size: 12px; selection-background-color: #6956ce;
 }
@@ -72,10 +72,10 @@ QListView#selectMenu { background: white; border: 1px solid #e4e0f4; padding: 4p
 QListView#selectMenu::item { padding: 8px 10px; border-radius: 7px; color: #403956; }
 QListView#selectMenu::item:hover { background: #f6f4ff; }
 QListView#selectMenu::item:selected { background: #ede9ff; color: #533cb2; }
-QSpinBox#stepper { border: 1px solid #e2def6; border-radius: 12px; padding: 0 34px;
+QAbstractSpinBox#stepper { border: 1px solid #e2def6; border-radius: 12px; padding: 0 34px;
     background: #f5f3ff; font-size: 15px; font-weight: 600; color: #392f75; }
-QSpinBox#stepper:focus { border-color: #9b89ef; }
-QSpinBox#stepper QLineEdit { border: none; padding: 0; background: transparent; color: #392f75; font-size: 15px; }
+QAbstractSpinBox#stepper:focus { border-color: #9b89ef; }
+QAbstractSpinBox#stepper QLineEdit { border: none; padding: 0; background: transparent; color: #392f75; font-size: 15px; }
 QPushButton#step { background: white; border: none; border-radius: 9px; padding: 0; }
 QPushButton#step:hover { background: #e7e1ff; }
 QPushButton#step:pressed { background: #d9d0ff; }

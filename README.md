@@ -17,7 +17,7 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m rag_studio
 ~~~
 
-首次安装需联网下载依赖和本地模型。之后可双击 `TraceRAG.cmd` 启动。
+首次安装需联网下载依赖和本地模型。从 BGE-small 升级时，请重新运行 `setup_models.py` 下载 BGE-M3。首次打开旧索引会在本机重新生成向量，无需重新导入文档。之后可双击 `TraceRAG.cmd` 启动。
 
 ## 运行检索测试
 
@@ -37,7 +37,7 @@ TraceRAG 支持 PDF、DOCX、PPTX、XLSX、CSV、HTML、TXT、Markdown、常见�
 
 ### 混合检索是如何工作的？
 
-Hybrid RAG 结合语义向量检索和 BM25 关键词检索，通过 RRF 融合排名并去重。点击「均衡检索」，可分别开启或关闭三项 Advanced RAG 优化。
+Hybrid RAG 结合语义向量检索和 BM25 关键词检索，通过[加权 RRF](docs/guide.md#加权-rrf) 融合排名并去重。可在检索设置和测试中心调整两路权重与 RRF 常数。点击「均衡检索」，可分别开启或关闭三项 Advanced RAG 优化。
 
 - **查询改写** 根据上下文补全问题。
 - **多询问生成** 用不同表述检索同一个问题。

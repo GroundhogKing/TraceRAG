@@ -18,6 +18,7 @@ BUNDLED = ROOT / "benchmarks" / "TraceRAG-Bench-Lite-v1.0.zip"
 SIZES = {"quick_20": "快速 20", "standard_100": "标准 100", "full_200": "完整 200"}
 SETTINGS = dict(chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP, embedding=EMBEDDING_MODEL,
                 reranker=RERANKER_MODEL, parser="markdown-v1")
+LEGACY_SETTINGS = dict(SETTINGS, embedding="bge-small-zh-v1.5")
 
 
 def digest(data):
@@ -46,7 +47,10 @@ class Package:
 
     @property
     def corpus(self):
-        return digest([SETTINGS, [(k, d["sha256"], d["file"]) for k, d in sorted(self.docs.items())]])
+        return self.corpus_id(SETTINGS)
+
+    def corpus_id(self, settings):
+        return digest([settings, [(k, d["sha256"], d["file"]) for k, d in sorted(self.docs.items())]])
 
     def align(self, chunks):
         rows = {}
@@ -167,16 +171,26 @@ def catalog(workspace):
 
 
 def experiment_workspace(store, config, meta):
+    if meta["settings"] not in (SETTINGS, LEGACY_SETTINGS):
+        raise WorkspaceError("基准索引配置已变化，请重新加载内置数据集。")
     workspace = isolated(store, config, meta["corpus"])
-    if meta["settings"] != SETTINGS or catalog(workspace) != meta["catalog"]:
+    if catalog(workspace) != meta["catalog"]:
         raise WorkspaceError("基准索引已变化或缺失，请从内置数据集重新加载后再试。")
-    return workspace
+    if meta["settings"] == LEGACY_SETTINGS:
+        # The dataset keeps its original directory. Snapshot the actual encoder only
+        # after Workspace has successfully built the new collection in that directory.
+        meta = dict(meta, settings=SETTINGS)
+        meta.pop("signature")
+        meta["signature"] = digest(meta)
+    return workspace, meta
 
 
 def install(store, config, pkg, size, domain, category, stop, progress):
     ids = pkg.select(size, domain, category)
     check(ids, "当前筛选没有题目")
-    workspace = isolated(store, config, pkg.corpus)
+    old_id = pkg.corpus_id(LEGACY_SETTINGS)
+    corpus = old_id if (cache(store) / old_id / "chroma.sqlite3").is_file() else pkg.corpus
+    workspace = isolated(store, config, corpus)
     existing = catalog(workspace)
     chunks = {}
     with TemporaryDirectory() as tmp:
@@ -197,9 +211,10 @@ def install(store, config, pkg, size, domain, category, stop, progress):
     progress(20, 20, "核验 200 道题的证据")
     aligned = pkg.align(chunks)
     rows = [aligned[uid] for uid in ids]
-    meta = dict(version=pkg.version, corpus=pkg.corpus, catalog=counts, settings=SETTINGS,
+    meta = dict(version=pkg.version, corpus=corpus, catalog=counts, settings=SETTINGS,
                 size=size, domain=domain, category=category, questions_sha256=digest(rows),
                 sources=pkg.docs)
+    previous = digest(dict(meta, settings=LEGACY_SETTINGS)) if corpus == old_id else None
     meta["signature"] = digest(meta)
     if stop.is_set():
         return None
@@ -209,4 +224,4 @@ def install(store, config, pkg, size, domain, category, stop, progress):
         archive.write_bytes(pkg.raw)
         archive.replace(base / "latest.zip")
     name = " · ".join(filter(None, (SIZES[size], domain.split(" / ")[-1][:48], category, "Bench Lite v" + pkg.version)))
-    return store.create(name, rows, benchmark=meta)
+    return store.create(name, rows, benchmark=meta, previous=previous)

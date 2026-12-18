@@ -5,7 +5,8 @@ import numpy as np
 from langchain_core.embeddings import Embeddings
 
 
-EMBEDDING_MODEL = "bge-small-zh-v1.5"
+EMBEDDING_MODEL = "bge-m3"
+EMBEDDING_DIM = 1024
 RERANKER_MODEL = "bge-reranker-base"
 
 
@@ -47,11 +48,13 @@ class SemanticEmbeddings(Embeddings):
         vectors = []
         for hidden in encoder(EMBEDDING_MODEL).run(texts):
             cls = hidden[:, 0, :]
+            if cls.shape[1] != EMBEDDING_DIM:
+                raise ValueError("向量维度与 BGE-M3 不一致")
             vectors.extend((cls / np.linalg.norm(cls, axis=1, keepdims=True)).tolist())
         return vectors
 
     def embed_query(self, text):
-        return self.embed_documents(["为这个句子生成表示以用于检索相关文章：" + text])[0]
+        return self.embed_documents([text])[0]
 
 
 def rerank(question, texts):

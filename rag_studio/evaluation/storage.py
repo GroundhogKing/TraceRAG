@@ -125,7 +125,7 @@ class DatasetStore:
         if db.execute("SELECT 1 FROM benchmark_sets WHERE dataset=?", (key,)).fetchone():
             raise ValueError("内置数据集只读")
 
-    def create(self, name, questions=(), *, imported=False, benchmark=None):
+    def create(self, name, questions=(), *, imported=False, benchmark=None, previous=None):
         name = field(name, "数据集名称", True, 100).strip()
         with closing(self.connect()) as db, db:
             if benchmark:
@@ -134,6 +134,12 @@ class DatasetStore:
                 existing = db.execute("SELECT dataset FROM benchmark_sets WHERE signature=?", (signature,)).fetchone()
                 if existing:
                     return existing[0]
+                if previous:
+                    old = db.execute("SELECT dataset FROM benchmark_sets WHERE signature=?", (previous,)).fetchone()
+                    if old:
+                        db.execute("UPDATE benchmark_sets SET signature=?,metadata=? WHERE dataset=?",
+                                   (signature, json.dumps(benchmark), old[0]))
+                        return old[0]
             if imported or benchmark:
                 base, i = name[:88], 2
                 while db.execute("SELECT 1 FROM datasets WHERE name=?", (name,)).fetchone():

@@ -113,6 +113,52 @@ class EvaluationWindowTests(unittest.TestCase):
             time.sleep(0.02)
         self.assertIsNone(win.worker)
 
+    def test_weighted_rrf(self):
+        from rag_studio.history import History
+        from rag_studio.retrieval import retrieve
+        history = History(Path(self.temp.name) / "weights.db")
+        self.addCleanup(history.db.close)
+        history.db.execute("INSERT INTO preferences VALUES(1, ?)", ('{"rerank":false}',))
+        settings = SettingsDialog(None, history.options())
+        panel = settings.fusion
+        self.assertEqual(panel.values(), dict(bm25_weight=1, dense_weight=1, rrf_c=60))
+        panel.bm25.setValue(2.5)
+        panel.dense.setValue(.5)
+        panel.constant.setValue(10)
+        history.save_options(settings.options())
+        opts = history.options()
+        self.assertEqual((opts.bm25_weight, opts.dense_weight, opts.rrf_c), (2.5, .5, 10))
+        panel.reset()
+        self.assertEqual(settings.options(), Options(rerank=False))
+        panel.bm25.setValue(0)
+        panel.dense.setValue(0)
+        self.assertFalse(panel.valid)
+        with self.assertRaises(ValueError):
+            Options(bm25_weight=0, dense_weight=0)
+        with self.assertRaises(ValueError):
+            Options(rrf_c=-1)
+
+        # Two overlapping result lists, one dense-only and one sparse-only chunk.
+        from types import SimpleNamespace
+        data = self.w.store.get(include=["metadatas", "documents"])
+        docs = [SimpleNamespace(metadata=m, page_content=t)
+                for m, t in zip(data["metadatas"], data["documents"])]
+        keys = [(d.metadata["document_id"], d.metadata["chunk"]) for d in docs]
+        with patch.object(self.w.store, "similarity_search_with_score",
+                          return_value=[(docs[0], 0), (docs[1], 0)]), \
+                patch("rag_studio.retrieval.BM25.search", return_value=[keys[2], keys[1]]):
+            sources, trace, *_ = retrieve(self.w, "测试", None, (), opts, False)
+            self.assertEqual([(s.document_id, s.chunk) for s in sources], [keys[1], keys[2], keys[0]])
+            self.assertEqual([r["rrf"] for r in trace["ranks"]], [0.25, round(2.5/11, 5), round(.5/11, 5)])
+            self.assertIn("C = 10", trace["steps"][2]["detail"])
+            _, multi, *_ = retrieve(self.w, "测试", None, (), opts, False, prepared=(["甲", "乙"], "本地规则"))
+            self.assertEqual(multi["ranks"][0]["rrf"], .5)
+            for b, d, first in ((1, 0, 2), (0, 1, 0)):
+                only = Options(False, False, False, bm25_weight=b, dense_weight=d, rrf_c=0)
+                sources, trace, *_ = retrieve(self.w, "测试", None, (), only, False)
+                self.assertEqual(sources[0].chunk, keys[first][1])
+                self.assertEqual(trace["ranks"][0]["rrf"], 1)
+
     def test_single_routes(self):
         settings = SettingsDialog(None, Options())
         for method in ("dense", "bm25"):

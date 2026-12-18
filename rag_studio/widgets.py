@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QTextDocument
-from PySide6.QtWidgets import QComboBox, QListView, QSpinBox, QFrame, QLabel, QPlainTextEdit, QPushButton, QScrollArea, QTextBrowser, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QListView, QSpinBox, QDoubleSpinBox, QFrame, QLabel, QPlainTextEdit, QPushButton, QScrollArea, QTextBrowser, QVBoxLayout, QWidget
 
 ACCENT = "#5b47c4"
 
@@ -240,18 +240,17 @@ class SelectBox(QComboBox):
         painter.end()
 
 
-class Stepper(QSpinBox):
-    def __init__(self, minimum, maximum, value):
-        super().__init__()
+class _StepControls:
+    def configure(self, minimum, maximum, value, name, width):
         self.setObjectName("stepper")
-        self.setAccessibleName("最多返回片段数")
+        self.setAccessibleName(name)
         self.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setRange(minimum, maximum)
         self.setValue(value)
-        self.setFixedSize(116, 38)
-        self.minus = self._control("minus", "减少片段数", self.stepDown, 4)
-        self.plus = self._control("plus", "增加片段数", self.stepUp, 82)
+        self.setFixedSize(width, 38)
+        self.minus = self._control("minus", "减少" + name, self.stepDown, 4)
+        self.plus = self._control("plus", "增加" + name, self.stepUp, width - 34)
         self.valueChanged.connect(self.sync)
         self.sync()
 
@@ -268,3 +267,17 @@ class Stepper(QSpinBox):
     def sync(self):
         self.minus.setEnabled(self.value() > self.minimum())
         self.plus.setEnabled(self.value() < self.maximum())
+
+
+class Stepper(_StepControls, QSpinBox):
+    def __init__(self, minimum, maximum, value, name="最多返回片段数"):
+        super().__init__()
+        self.configure(minimum, maximum, value, name, 116)
+
+
+class WeightStepper(_StepControls, QDoubleSpinBox):
+    def __init__(self, name, value):
+        super().__init__()
+        self.setDecimals(2)
+        self.setSingleStep(0.1)
+        self.configure(0, 99.99, value, name, 128)

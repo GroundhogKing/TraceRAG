@@ -8,6 +8,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QGridLayout, QHBoxLay
                                QHeaderView, QLineEdit, QMessageBox, QProgressDialog,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
+from ..models import EMBEDDING_MODEL
+from ..fusion_ui import FusionControls
+from ..retrieval import Options, rrf_term
 from ..widgets import help_icon, label
 from .editor import card, command, editor, listing, selector
 from .experiments import (STRATEGIES, calls_per_question, delete_experiment,
@@ -19,7 +22,7 @@ class Setup(QDialog):
     def __init__(self, page):
         super().__init__(page)
         self.setWindowTitle("新建检索测试")
-        self.resize(790, 610)
+        self.resize(880, 675)
         self.page = page
         box = QVBoxLayout(self)
         box.setContentsMargins(22, 18, 22, 18)
@@ -40,7 +43,7 @@ class Setup(QDialog):
         box.addWidget(self.coverage)
         columns = QHBoxLayout()
         box.addLayout(columns, 1)
-        left, right = card(columns, 6), card(columns, 5)
+        left, right = card(columns, 7), card(columns, 5)
         actions = QHBoxLayout()
         actions.addWidget(label("检索策略", "subhead"), 1)
         actions.addWidget(command("三组基线", lambda: self.choose(3)))
@@ -55,7 +58,9 @@ class Setup(QDialog):
             grid.addWidget(btn, i // 2, i % 2)
             self.buttons[strategy] = btn
         left.addLayout(grid)
-        left.addWidget(label("混合检索采用 RRF 融合。三项优化可组成 8 组测试。", "fine", True))
+        self.fusion = FusionControls(page.host.options, explain=True)
+        left.addWidget(self.fusion)
+        self.fusion.changed.connect(self.refresh)
         left.addStretch()
         right.addWidget(label("Top K  ·  可多选", "subhead"))
         ks = QGridLayout()
@@ -75,6 +80,9 @@ class Setup(QDialog):
         right.addWidget(self.planner)
         self.privacy = label("", "fine", True)
         right.addWidget(self.privacy)
+        right.addWidget(label("融合示例  ·  单次查询", "section"))
+        self.example = label("", "muted", True)
+        right.addWidget(self.example)
         right.addStretch()
         right.addWidget(label("五项指标", "section"))
         right.addWidget(label("Recall、Precision、Hit Rate、MRR、NDCG", "muted", True))
@@ -102,13 +110,31 @@ class Setup(QDialog):
         meta = self.page.store.benchmark(self.datasets.currentData())
         self.documents = len(meta["catalog"]) if meta else len(self.page.host.entries)
         scope = "独立基准库 v" + meta["version"] if meta else "全部资料"
-        self.coverage.setText(f"{scope}  ·  {self.documents} 份文档    /    "
+        self.coverage.setText(f"{scope}  ·  {self.documents} 份文档  ·  向量模型 {EMBEDDING_MODEL}    /    "
                               f"已标注 {self.count} 题，未标注 {len(rows)-self.count} 题。仅测试正式问题，运行前核验证据。")
         self.refresh()
 
     def refresh(self):
         self.strategies = [s for s, b in self.buttons.items() if b.isChecked()]
         self.ks = [k for k, b in self.cutoffs.items() if b.isChecked()]
+        hybrid = any(STRATEGIES[s].method == "hybrid" for s in self.strategies)
+        self.fusion.setEnabled(hybrid)
+        if not hybrid:
+            self.example.setText("选择任一混合策略后，可调整权重与常数。")
+        elif not self.fusion.valid:
+            self.example.setText("两路权重不能同时为 0。")
+        else:
+            b, d, c = self.fusion.bm25.value(), self.fusion.dense.value(), self.fusion.constant.value()
+            first = rrf_term(b, 1, c)
+            both = rrf_term(b, 10, c) + rrf_term(d, 10, c)
+            if b and d:
+                order = "两者同分" if abs(first - both) < 1e-12 else ("A 排在前面" if first > both else "B 排在前面")
+                self.example.setText(f"A  仅 BM25 第 1 名    {first:.6f}\n"
+                                     f"B  两路均为第 10 名    {both:.6f}\n"
+                                     f"{order}，重排序前按得分从高到低排列。")
+            else:
+                self.example.setText("已停用权重为 0 的检索通道。仅使用" +
+                                     (" BM25 " if b else "向量") + "检索。")
         calls = calls_per_question(self.strategies)
         self.online = bool(self.planner.currentData() and calls)
         self.planner.setEnabled(bool(calls))
@@ -118,7 +144,7 @@ class Setup(QDialog):
             self.privacy.setText("使用本地检索，不请求模型或生成回答。启用模型问答后可选择模型优化查询。")
         self.start.setText("确认发送并测试" if self.online else "开始测试")
         ready = bool(self.name.text().strip() and self.documents and self.count and self.ks and self.strategies)
-        self.start.setEnabled(ready)
+        self.start.setEnabled(ready and (not hybrid or self.fusion.valid))
         if not self.documents:
             self.estimate.setText("请先导入资料，或选择内置数据集。")
         elif not self.count:
@@ -163,6 +189,7 @@ def launch_experiment(page):
         return
     args = (host.workspace, page.store, dialog.datasets.currentData(), dialog.name.text().strip(),
             dialog.strategies, dialog.ks, dialog.online)
+    fusion = Options(**dialog.fusion.values()) if dialog.fusion.isEnabled() else None
     progress = Progress(host)
     progress.show()
 
@@ -177,7 +204,7 @@ def launch_experiment(page):
             show_results(page, key)
 
     host.start_task("正在测试检索效果…",
-                    lambda: run_experiment(*args, progress.stop, progress.advanced.emit),
+                    lambda: run_experiment(*args, progress.stop, progress.advanced.emit, fusion=fusion),
                     finish, lambda msg: finish(error=msg))
 
 
@@ -322,6 +349,13 @@ class Results(QDialog):
         self.status.setText(f"{self.info['dataset_name']}  ·  {len(cfg['documents'])} 份资料  ·  "
                             f"{cfg['planner']}  ·  有效题 {len(self.questions)}  ·  跳过 {len(cfg['skipped'])}  ·  "
                             f"已执行 {count}/{self.info['total']}  {self.info['details']}")
+        if any(o.get("method", "hybrid") != "bm25" and o.get("dense_weight", 1)
+               for o in cfg["strategies"].values()):
+            model = cfg.get("embedding") or (cfg.get("benchmark") or {}).get("settings", {}).get("embedding")
+            self.status.setText(self.status.text() + f"  ·  向量模型 {model or '旧版未记录'}")
+        hybrid = next((o for o in cfg["strategies"].values() if o.get("method", "hybrid") == "hybrid"), None)
+        if hybrid:
+            self.status.setText(self.status.text() + "\n" + Options(**hybrid).fusion_summary)
         if cfg.get("benchmark"):
             meta = cfg["benchmark"]
             self.status.setToolTip(f"独立基准库 v{meta['version']}\n题集 SHA-256  {meta['questions_sha256']}\n"

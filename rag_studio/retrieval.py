@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, asdict
 from time import perf_counter
 
-from .models import rerank
+from .models import EMBEDDING_MODEL, rerank
 
 METHODS = {"hybrid": "混合检索", "dense": "向量检索", "bm25": "BM25 检索"}
 PRESETS = {"快速": (False, False, False), "均衡": (True, False, True), "深度": (True, True, True)}
@@ -19,10 +19,22 @@ class Options:
     rerank: bool = True
     k: int = 5
     method: str = "hybrid"
+    bm25_weight: float = 1.0
+    dense_weight: float = 1.0
+    rrf_c: int = 60
 
     def __post_init__(self):
         if self.method not in METHODS:
             raise ValueError("未知检索方式")
+        weights = (self.bm25_weight, self.dense_weight)
+        if not all(0 <= w <= 99.99 for w in weights) or not any(weights):
+            raise ValueError("权重需在 0 至 99.99 之间，且不能同时为 0")
+        if type(self.rrf_c) is not int or not 0 <= self.rrf_c <= 999:
+            raise ValueError("RRF 常数需为 0 至 999 的整数")
+
+    @property
+    def fusion_summary(self):
+        return f"加权 RRF   ·   BM25 {self.bm25_weight:g}   ·   向量 {self.dense_weight:g}   ·   C = {self.rrf_c}"
 
     @property
     def title(self):
@@ -32,6 +44,11 @@ class Options:
     def preset(self):
         flags = self.rewrite, self.multi, self.rerank
         return next((name for name, values in PRESETS.items() if values == flags), "自定义")
+
+
+def rrf_term(weight, rank, constant):
+    """Contribution of one 1-based rank on one retrieval route."""
+    return weight / (constant + rank)
 
 
 def keywords(text):
@@ -170,9 +187,12 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
 
     where = {"document_id": scope} if scope else None
     method = options.method
-    stage = "混合检索与 RRF 融合" if method == "hybrid" else METHODS[method]
+    # Single-channel multi-query fusion retains the original equal weights and C.
+    params = options if method == "hybrid" else Options()
+    stage = "混合检索与加权 RRF 融合" if method == "hybrid" else METHODS[method]
     docs = {}
-    if method == "dense":
+    dense_only = method == "dense" or not params.bm25_weight
+    if dense_only:
         sample = workspace.store.get(where=where, limit=1, include=["metadatas"])["metadatas"]
         first = sample[0] if sample else None
     else:
@@ -199,26 +219,32 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
     dense_count = sparse_count = 0
     for query in queries:
         dense = []
-        if method != "bm25":
+        if method != "bm25" and params.dense_weight:
             for doc, distance in workspace.store.similarity_search_with_score(query, k=12, filter=where):
                 meta = doc.metadata
                 if 1 - distance >= 0.40:
                     key = meta["document_id"], meta["chunk"]
                     dense.append(key)
-                    if method == "dense":
+                    if dense_only:
                         docs[key] = meta, doc.page_content
-        sparse = corpus.search(query, 12) if method != "dense" else []
+        sparse = corpus.search(query, 12) if not dense_only else []
         dense_count += len(dense)
         sparse_count += len(sparse)
-        for hits in (dense, sparse):
+        for hits, weight in ((dense, params.dense_weight), (sparse, params.bm25_weight)):
             for rank, key in enumerate(hits, 1):
                 if key in docs:
-                    scores[key] += 1 / (60 + rank) if fusion else 1
+                    scores[key] += rrf_term(weight, rank, params.rrf_c) if fusion else 1
     trace.update(dense=dense_count, sparse=sparse_count, unique=len(scores))
     detail = f"语义 {dense_count} 条  ·  BM25 {sparse_count} 条" if method == "hybrid" else f"命中 {dense_count + sparse_count} 条"
     if method != "hybrid" and fusion:
         stage += "与多查询 RRF 融合"
-    step(stage, f"{detail}  →  去重后 {len(scores)} 条")
+    detail += f"  →  去重后 {len(scores)} 条"
+    if method != "bm25" and params.dense_weight:
+        trace["embedding"] = EMBEDDING_MODEL
+        detail += f"  ·  {EMBEDDING_MODEL}"
+    if method == "hybrid":
+        detail += "\n" + params.fusion_summary
+    step(stage, detail)
     candidates = [key for key, _ in scores.most_common(20)]
     ranked = candidates
     logits = {}

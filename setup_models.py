@@ -4,7 +4,7 @@ from pathlib import Path
 import hashlib
 import requests
 
-MODELS = {"bge-small-zh-v1.5":"75c43b069aac4d136ba6bc1122f995fedcfd2781",
+MODELS = {"bge-m3":"4de13258303883538bd53b696b452bf8099f0858",
           "bge-reranker-base":"280bcc27a84e0b898c251e06fddb25171bd9b101"}
 
 def fetch(name):

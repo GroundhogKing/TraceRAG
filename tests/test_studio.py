@@ -36,6 +36,31 @@ class StudioTests(unittest.TestCase):
         cls.app.setStyle("Fusion")
         cls.app.setStyleSheet(STYLESHEET)
 
+    def test_upgrade_from_bge_small(self):
+        import chromadb
+        from chromadb.config import Settings
+        from rag_studio.models import SemanticEmbeddings
+        folder = self.root / "from-small"
+        client = chromadb.PersistentClient(path=str(folder), settings=Settings(anonymized_telemetry=False))
+        old = client.create_collection("zhiyu_bge_zh_v1")
+        meta = dict(name="文档.md", document_id="old", chunk=1, page=0)
+        old.add(ids=["old:0"], documents=["测试服务配置"], metadatas=[meta], embeddings=[[0.1]*512])
+        (folder / "bge-migrated").touch()
+        ws = Workspace(AppConfig(), folder)
+        with patch.object(SemanticEmbeddings, "embed_documents", side_effect=RuntimeError("interrupted")):
+            with self.assertRaises(RuntimeError):
+                ws.library()
+        self.assertFalse((folder / "bge-m3-v1-ready").exists())
+        self.assertEqual(ws.library()[0].chunks, 1)
+        result = ws.store.get(include=["embeddings", "metadatas", "documents"])
+        self.assertEqual(result["ids"], ["old:0"])
+        self.assertEqual(result["metadatas"], [meta])
+        self.assertEqual(result["documents"], ["测试服务配置"])
+        self.assertEqual(len(result["embeddings"][0]), 1024)
+        self.assertEqual(len(old.get(include=["embeddings"])["embeddings"][0]), 512)
+        ws.remove("old")
+        self.assertFalse(Workspace(AppConfig(), folder).library())
+
     def test_legacy(self):
         import chromadb
         import sqlite3

@@ -8,6 +8,7 @@ from time import perf_counter
 
 from ..llm import WorkspaceError
 from ..retrieval import Options, plan, retrieve
+from ..models import EMBEDDING_MODEL
 from .benchmark import experiment_workspace, digest
 from .metrics import scores
 
@@ -113,10 +114,16 @@ def evaluate_one(workspace, q, grades, opts, ks, online, plans):
                 scores={str(k): scores(grades, ranking, k) for k in ks})
 
 
-def run_experiment(workspace, store, dataset, name, strategies, ks, online, stop, progress):
+def run_experiment(workspace, store, dataset, name, strategies, ks, online, stop, progress, *, fusion=None):
     if not name.strip() or not strategies or not ks or not all(1 <= k <= 8 for k in ks):
         raise WorkspaceError("请填写测试名称，选择策略与 Top K。")
-    options = {s: replace(STRATEGIES[s], k=max(ks)) for s in strategies}
+    options = {}
+    for strategy in strategies:
+        base = STRATEGIES[strategy]
+        if base.method == "hybrid" and fusion:
+            base = replace(base, bm25_weight=fusion.bm25_weight, dense_weight=fusion.dense_weight,
+                           rrf_c=fusion.rrf_c)
+        options[strategy] = replace(base, k=max(ks))
     online = bool(online and calls_per_question(strategies))
     if online:
         workspace.config.validate()
@@ -125,14 +132,14 @@ def run_experiment(workspace, store, dataset, name, strategies, ks, online, stop
     if meta:
         if digest(snapshot["questions"]) != meta["questions_sha256"]:
             raise WorkspaceError("基准题集已变化，请重新加载。")
-        workspace = experiment_workspace(store, workspace.config, meta)
+        workspace, meta = experiment_workspace(store, workspace.config, meta)
     valid, skipped = resolve(workspace, snapshot["questions"], stop)
     if stop.is_set():
         return None
     if meta and skipped:
         raise WorkspaceError("基准证据与索引不一致，已停止测试。")
     total = len(valid) * len(options)
-    config = dict(benchmark=meta, ks=sorted(set(ks)), strategies={s: asdict(o) for s, o in options.items()},
+    config = dict(embedding=EMBEDDING_MODEL, benchmark=meta, ks=sorted(set(ks)), strategies={s: asdict(o) for s, o in options.items()},
                   planner=workspace.config.label if online else "本地规则", skipped=skipped,
                   documents=[asdict(doc) for doc in workspace.library()],
                   questions=[dict(q, mapped=[[doc, chunk, g] for (doc, chunk), g in grades.items()])
