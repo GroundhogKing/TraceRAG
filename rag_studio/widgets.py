@@ -175,6 +175,11 @@ class AnswerView(QTextBrowser):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.document().setDocumentMargin(1)
+        self.set_content(text, markdown)
+        self.document().documentLayout().documentSizeChanged.connect(self.resize_to_text)
+        self.resize_to_text()
+
+    def set_content(self, text, markdown=True):
         if markdown:
             flags = QTextDocument.MarkdownFeature
             # Render model text without HTML or embedded image resources.
@@ -182,8 +187,6 @@ class AnswerView(QTextBrowser):
             self.document().setMarkdown(safe_text, flags.MarkdownDialectGitHub | flags.MarkdownNoHTML)
         else:
             self.setPlainText(text)
-        self.document().documentLayout().documentSizeChanged.connect(self.resize_to_text)
-        self.resize_to_text()
 
     def resize_to_text(self, *_args):
         height = int(self.document().size().height()) + 4

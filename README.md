@@ -35,6 +35,6 @@ TraceRAG 支持 PDF、DOCX、PPTX、XLSX、CSV、HTML、TXT、Markdown、常见�
 
 ### 如何启用模型问答？
 
-打开「模型设置」，选择服务商，核对模型 ID 和 API Base URL，按需填写 API Key，点击「启用模型问答」。使用外部服务前请查看[模型设置与隐私](docs/guide.md#模型设置与隐私)。
+打开「模型设置」，选择服务商，核对模型 ID 和 API Base URL，按需填写 API Key，点击「启用模型问答」。默认开启流式输出，可在生成时点击「停止生成」。使用外部服务前请查看[模型设置与隐私](docs/guide.md#模型设置与隐私)。
 
 [使用指南](docs/guide.md) · [系统架构](docs/guide.md#系统架构) · [模型配置示例](.env.example) · [MIT 许可证](LICENSE)

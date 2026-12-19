@@ -288,7 +288,8 @@ class Workspace:
 
     def ask(self, question: str, use_llm: bool, *, scope: str | None = None,
             history: tuple[tuple[str, str], ...] = (), k: int = 5,
-            options: Options | None = None, template: Template | None = None) -> Answer:
+            options: Options | None = None, template: Template | None = None,
+            on_chunk=None, cancel=None) -> Answer:
         if not question.strip() or (not use_llm and not terms(question)):
             return Answer("请输入包含关键词的文本问题。", [])
         mode = template.mode if template else "augmented"
@@ -305,7 +306,17 @@ class Workspace:
             name = template.name if template else "未使用模板"
             system = template.system(bool(sources)) if template else system_prompt(bool(sources))
             trace["prompt"] = dict(name=name, mode=mode, system=system)
-            text = self._generate(question, sources, history, system)
+            if cancel is not None and cancel.is_set():
+                raise WorkspaceError("已停止生成")
+
+            def receive(piece):
+                if "ttft_ms" not in trace and piece.strip():
+                    trace["ttft_ms"] = round((perf_counter() - generation_start) * 1000, 2)
+                on_chunk(piece)
+
+            generation_start = perf_counter()
+            text = self._generate(question, sources, history, system,
+                                  receive if on_chunk is not None else None, cancel)
             detail = f"{self.config.label} · {name} · {MODES[mode][0]}模式"
             if mode != "free":
                 detail += " · 已附加资料片段" if sources else " · 无匹配片段"
@@ -331,7 +342,7 @@ class Workspace:
             excerpts.append(f"[{index}] {excerpt[:260]}{'…' if len(excerpt) > 260 else ''}")
         return "从资料中找到以下相关片段。\n\n" + "\n\n".join(excerpts)
 
-    def _generate(self, question: str, sources: list[Source], history, system: str) -> str:
+    def _generate(self, question: str, sources: list[Source], history, system: str, on_chunk=None, cancel=None) -> str:
         context = "\n\n".join(
             f"[{index}] {source.name} · {source.location}\n{source.text}"
             for index, source in enumerate(sources, 1)
@@ -342,7 +353,8 @@ class Workspace:
         prompt = question
         if sources:
             prompt += f"\n\n--- 附加参考资料 ---\n{context}"
-        return self.config.invoke([("system", system), *previous, ("human", prompt)])
+        return self.config.invoke([("system", system), *previous, ("human", prompt)],
+                                  on_chunk=on_chunk, cancel=cancel)
 
 
 def read_pages(content: bytes, suffix: str) -> list[tuple[int, str]]:

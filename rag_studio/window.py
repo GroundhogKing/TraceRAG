@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from queue import SimpleQueue
+from threading import Event
 from collections.abc import Callable
 from pathlib import Path
 from hashlib import sha256
@@ -286,6 +288,9 @@ class StudioWindow(QMainWindow, ConversationPanel):
         self.send_button = button("", "send", "send", "发送问题")
         self.send_button.clicked.connect(self.send)
         tools.addWidget(self.send_button)
+        self.stop_button = button("停止生成", role="primary")
+        self.stop_button.hide()
+        tools.addWidget(self.stop_button)
         layout.addLayout(tools)
         return composer
 
@@ -664,9 +669,67 @@ class StudioWindow(QMainWindow, ConversationPanel):
         self.messages.addWidget(pending)
         self.scroll_to_latest()
 
-        def complete(answer: Answer):
+        use_llm = self.use_llm
+        streaming = use_llm and self.workspace.config.streaming
+        if streaming:
+            cancel = Event()
+            pieces = SimpleQueue()
+            preview = AnswerView("", markdown=True)
+            self.messages.addWidget(preview)
+            preview.hide()
+            timer = QTimer(preview)
+            partial = []
+
+            def refresh():
+                if pieces.empty() or cancel.is_set():
+                    return
+                while not pieces.empty():
+                    partial.append(pieces.get_nowait())
+                pending.hide()
+                preview.set_content("".join(partial))
+                preview.show()
+                self.scroll_to_latest()
+
+            def stop():
+                cancel.set()
+                self.stop_button.setEnabled(False)
+                self.status.setText("正在停止生成…")
+
+            timer.timeout.connect(refresh)
+            timer.start(50)
+            self.send_button.hide()
+            self.stop_button.setEnabled(True)
+            self.stop_button.show()
+            self.stop_button.clicked.connect(stop)
+
+        def finish(error=""):
             pending.hide()
             pending.deleteLater()
+            if streaming:
+                timer.stop()
+                if error and not cancel.is_set():
+                    refresh()
+                preview.hide()
+                preview.deleteLater()
+                self.stop_button.clicked.disconnect(stop)
+                self.stop_button.hide()
+                self.send_button.show()
+                if cancel.is_set():
+                    error = "已停止生成"
+            if error:
+                text = "".join(partial).strip() if streaming else ""
+                if text:
+                    self.add_message(text, generated=True, title=f"{error} · 未保存")
+                else:
+                    self.add_message(error, title="已停止" if streaming and cancel.is_set() else "请求失败")
+                if not self.question.toPlainText().strip():
+                    self.question.setPlainText(question)
+                return False
+            return True
+
+        def complete(answer: Answer):
+            if not finish():
+                return
             mode = self.workspace.config.label if answer.generated else "本地检索"
             try:
                 self.chat_id = self.history.append(self.chat_id, question, answer, mode, scope)
@@ -677,20 +740,18 @@ class StudioWindow(QMainWindow, ConversationPanel):
             self.add_message(answer.text, generated=answer.generated, sources=answer.sources, title=mode, trace=answer.trace)
             self.show_sources(answer.sources)
 
-        def fail(message: str):
-            pending.hide()
-            pending.deleteLater()
-            self.add_message(message, title="请求失败")
-            if not self.question.toPlainText().strip():
-                self.question.setPlainText(question)
-
         recent = self.history.turns(self.chat_id)[-3:]
         history = tuple((t.question, t.answer.text) for t in recent if t.scope == scope
                         and (not base or free or (t.answer.trace or {}).get("base_documents") == list(base.documents))
                         and (not free or (t.answer.trace or {}).get("prompt", {}).get("mode") == "free"))
-        use_llm = self.use_llm
-        self.start_task("模型正在回答…" if use_llm else "正在检索…",
-                        lambda: self.workspace.ask(question, use_llm, scope=scope, history=history, options=self.options, template=template), complete, fail)
+
+        def ask():
+            return self.workspace.ask(question, use_llm, scope=scope, history=history,
+                                      options=self.options, template=template,
+                                      on_chunk=pieces.put if streaming else None,
+                                      cancel=cancel if streaming else None)
+
+        self.start_task("模型正在回答…" if use_llm else "正在检索…", ask, complete, finish)
 
     def add_message(self, text: str, *, is_user: bool = False, generated: bool = False,
                     sources: list[Source] | None = None, title: str = "", trace=None):

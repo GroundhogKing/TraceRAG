@@ -34,6 +34,49 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual(str(request.url), url + "/chat/completions")
                 self.assertEqual(request.headers["authorization"], "Bearer fake-" + code)
                 self.assertEqual(json.loads(request.content)["model"], cfg.model)
+                self.assertFalse(json.loads(request.content).get("stream"))
+
+    def test_streaming_chat(self):
+        from threading import Event
+        import asyncio
+
+        def event(delta, reason=None):
+            data = {"id": "test", "object": "chat.completion.chunk", "model": "test", "created": 1,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+            return ("data: " + json.dumps(data) + "\n\n").encode()
+
+        cancel = Event()
+
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield event({"role": "assistant"})
+                yield event({"content": "你好"})
+                if cancel.is_set():
+                    await asyncio.sleep(5)
+                yield event({"content": " **世界**"})
+                yield event({}, "stop")
+                yield b"data: [DONE]\n\n"
+
+        def send(request):
+            self.assertTrue(json.loads(request.content)["stream"])
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream())
+
+        parts = []
+        cfg = AppConfig("test", "test")
+        options = dict(transport=httpx.MockTransport(send), cancel=cancel)
+        reply = cfg.invoke([("human", "ping")], on_chunk=parts.append, **options)
+        self.assertEqual(parts, ["你好", " **世界**"])
+        self.assertEqual(reply, "".join(parts))
+        with self.assertRaisesRegex(WorkspaceError, "已停止"):
+            cfg.invoke([("human", "ping")], on_chunk=lambda _: cancel.set(), **options)
+
+    def test_stream_error(self):
+        def reject(request):
+            return httpx.Response(400, json={"error": {"message": "unsupported"}})
+
+        with self.assertRaisesRegex(WorkspaceError, "关闭流式输出"):
+            AppConfig("test").invoke([("human", "ping")], on_chunk=lambda _: None,
+                                     transport=httpx.MockTransport(reject))
 
     def test_dashscope_default(self):
         cfg = AppConfig("test", "qwen-plus", "dashscope")
@@ -83,6 +126,9 @@ class ProviderTests(unittest.TestCase):
         QTest.qWait(90)
         if os.getenv("SAVE_PROVIDER_PREVIEW"):
             dlg.grab().save(str(Path(__file__).resolve().parents[1] / "docs/images/providers.png"))
+        self.assertTrue(dlg.config().streaming)
+        dlg.streaming.setChecked(False)
+        self.assertFalse(dlg.config().streaming)
         dlg.url.setText("https://example.com/v1")
         self.assertFalse(dlg.config().api_key)
         self.assertFalse(dlg.apply.isEnabled())

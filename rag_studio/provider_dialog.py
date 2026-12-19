@@ -1,4 +1,4 @@
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLineEdit, QVBoxLayout
+from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout, QLineEdit, QVBoxLayout
 
 from .llm import AppConfig, PROVIDERS, WorkspaceError
 from .widgets import SelectBox, button, label, panel
@@ -40,6 +40,11 @@ class ProviderDialog(QDialog):
             box.addWidget(label(title, "section"))
             widget.setAccessibleName(title)
             box.addWidget(widget)
+        self.streaming = None
+        if not vision:
+            self.streaming = QCheckBox("流式输出（仅聊天回答）")
+            self.streaming.setChecked(profiles[active].streaming)
+            box.addWidget(self.streaming)
         layout.addWidget(card)
         self.status = label("", "notice", True)
         self.status.setMinimumHeight(38)
@@ -82,7 +87,8 @@ class ProviderDialog(QDialog):
 
     def config(self):
         return AppConfig(self.key.text().strip() or self.saved_key, self.model.text().strip(),
-                         self.profile.provider, self.url.text().strip())
+                         self.profile.provider, self.url.text().strip(),
+                         streaming=self.streaming.isChecked() if self.streaming is not None else False)
 
     def validate(self):
         if not hasattr(self, "saved_key"):

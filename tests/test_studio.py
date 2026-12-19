@@ -123,7 +123,7 @@ class StudioTests(unittest.TestCase):
 
     def test_restart_mode(self):
         folder = self.root / "restart" / "index"
-        cfg = AppConfig("mock-key", "qwen-plus", "dashscope")
+        cfg = AppConfig("mock-key", "qwen-plus", "dashscope", streaming=False)
         def reopen(config):
             win = StudioWindow(Workspace(config, folder))
             self.wait_idle(win)
@@ -135,7 +135,7 @@ class StudioTests(unittest.TestCase):
             win.model_settings()
         win.close()
         win.history.db.close()
-        with patch.object(AppConfig, "load", return_value=cfg):
+        with patch.object(AppConfig, "load", return_value=AppConfig("mock-key", "qwen-plus", "dashscope")):
             win = reopen(AppConfig("other"))
         self.assertTrue(win.use_llm)
         self.assertEqual(win.mode_badge.text(), "通义千问")
@@ -144,6 +144,7 @@ class StudioTests(unittest.TestCase):
             win.send()
             self.wait_idle(win)
             invoke.assert_called_once()
+            self.assertIsNone(invoke.call_args.kwargs["on_chunk"])
             self.assertTrue(win.history.turns(win.chat_id)[0].answer.generated)
         self.assertFalse(win.history.restore_mode(AppConfig("", "qwen-plus", "dashscope"))[1])
         with patch("rag_studio.window.ProviderDialog.exec", return_value=1):
@@ -154,6 +155,58 @@ class StudioTests(unittest.TestCase):
         self.assertFalse(win.use_llm)
         win.close()
         win.history.db.close()
+
+    def test_streaming_window(self):
+        from rag_studio.widgets import AnswerView
+        workspace = Workspace(AppConfig("test"), self.root / "stream" / "index")
+        win = StudioWindow(workspace)
+        win.show()
+        self.wait_idle(win)
+        win.use_llm = True
+
+        def respond(messages, *, on_chunk, cancel):
+            on_chunk("**第一段**")
+            cancel.wait(3)
+            return "不应保存"
+
+        with patch.object(AppConfig, "invoke", side_effect=respond):
+            win.question.setPlainText("测试中止")
+            win.send()
+            for _ in range(100):
+                QTest.qWait(20)
+                if any(v.isVisible() and v.toPlainText() == "第一段" for v in win.findChildren(AnswerView)):
+                    break
+            else:
+                self.fail("未显示增量 Markdown")
+            win.stop_button.click()
+            self.wait_idle(win)
+            self.assertIsNone(win.chat_id)
+            self.assertEqual(win.question.toPlainText(), "测试中止")
+            self.assertTrue(win.send_button.isVisible())
+
+        def fail(messages, *, on_chunk, cancel):
+            from rag_studio.llm import WorkspaceError
+            on_chunk("中断前的片段")
+            raise WorkspaceError("连接中断")
+
+        with patch.object(AppConfig, "invoke", side_effect=fail):
+            win.send()
+            self.wait_idle(win)
+            self.assertIsNone(win.chat_id)
+            self.assertTrue(any(v.toPlainText() == "中断前的片段" for v in win.findChildren(AnswerView)))
+
+        def complete(messages, *, on_chunk, cancel):
+            on_chunk("第一段")
+            on_chunk("第二段")
+            return "第一段第二段"
+
+        with patch.object(AppConfig, "invoke", side_effect=complete):
+            win.send()
+            self.wait_idle(win)
+            turn, = win.history.turns(win.chat_id)
+            self.assertEqual(turn.answer.text, "第一段第二段")
+            self.assertIn("ttft_ms", turn.answer.trace)
+        win.close()
 
     def test_model_without_chunks(self):
         question = "讲讲我的cmakelists的组成"

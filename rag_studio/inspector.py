@@ -136,6 +136,8 @@ class TraceDialog(QDialog):
         box.setSpacing(10)
         top = QHBoxLayout()
         top.addWidget(label("检索过程", "title"), 1)
+        if "ttft_ms" in trace:
+            top.addWidget(label(f"首字延迟  {trace['ttft_ms']:,.1f} ms", "subhead"))
         top.addWidget(label(f"总耗时  {trace['ms']:,.1f} ms", "subhead"))
         box.addLayout(top)
         cfg = trace["options"]

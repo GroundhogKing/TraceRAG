@@ -42,7 +42,7 @@ class History:
 
     def save_mode(self, cfg, enabled):
         # Persist only a profile reference. Never store a key or a custom URL in history.
-        selection = {"provider": cfg.provider, "model": cfg.model, "enabled": enabled,
+        selection = {"provider": cfg.provider, "model": cfg.model, "enabled": enabled, "streaming": cfg.streaming,
                      "endpoint": sha256(cfg.url.encode()).hexdigest()}
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO preferences VALUES(2,?)", (json.dumps(selection),))
@@ -58,7 +58,7 @@ class History:
         cfg = default if provider == default.provider else AppConfig.load(provider)
         if selection["endpoint"] != sha256(cfg.url.encode()).hexdigest():
             return cfg, False, "接口地址已变化，请在模型设置中重新启用" if selection["enabled"] else ""
-        cfg = replace(cfg, model=selection["model"])
+        cfg = replace(cfg, model=selection["model"], streaming=selection.get("streaming", True))
         if not selection["enabled"]:
             return cfg, False, ""
         try:
