@@ -95,7 +95,8 @@ class ExperimentTests(unittest.TestCase):
         chunks = self.w.chunks(self.entry.document_id)
         docs = [SimpleNamespace(metadata=vars(c), page_content=c.text) for c in chunks]
         keys = [(c.document_id, c.chunk) for c in chunks]
-        weights = {c.name + "\n" + c.text: i for i, c in enumerate(chunks)}
+        # Even when every logit is below -4, rank all candidates and keep the best K.
+        weights = {c.name + "\n" + c.text: i - len(chunks) - 4 for i, c in enumerate(chunks)}
         with patch.object(self.w.store, "similarity_search_with_score",
                           side_effect=lambda q, k, filter: [(d, 0) for d in docs[:k]]) as dense, \
                 patch("rag_studio.retrieval.BM25.search", side_effect=lambda q, n: keys[:n]) as sparse, \
@@ -107,6 +108,7 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual([call.args[1] for call in sparse.call_args_list], [2, 6, 10])
         self.assertEqual(rank.call_count, min(10, len(chunks)))
         by_k = groups["混合 + 重排"][0]["by_k"]
+        self.assertEqual([len(by_k[k]["hits"]) for k in ("1", "3", "5")], [1, 3, 5])
         self.assertEqual(by_k["1"]["hits"][0]["chunk"], chunks[1].chunk)
         self.assertEqual(by_k["3"]["hits"][0]["chunk"], chunks[5].chunk)
         self.assertEqual(by_k["3"]["reused_pairs"], 2)

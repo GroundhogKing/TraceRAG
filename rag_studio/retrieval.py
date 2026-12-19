@@ -290,7 +290,7 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
         else:
             for key, text in zip(candidates, texts):
                 logits[key] = reuse(("rerank", queries[0], text), lambda: rerank(queries[0], [text])[0])
-        ranked = sorted((c for c in candidates if logits[c] >= -4), key=logits.get, reverse=True)
+        ranked = sorted(candidates, key=logits.get, reverse=True)
     selected = ranked[:options.k]
     detail = ("BGE 交叉编码器" if candidates else "无候选片段") if options.rerank else "关闭，沿用初始排名"
     step("重排序", f"{detail}  ·  {len(candidates)} 个候选  →  选取 {len(selected)} 个")

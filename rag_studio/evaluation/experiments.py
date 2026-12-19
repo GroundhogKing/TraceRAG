@@ -152,7 +152,7 @@ def run_experiment(workspace, store, dataset, name, strategies, ks, online, stop
     if stop.is_set():
         return None
     total = len(valid) * len(options)
-    config = dict(embedding=EMBEDDING_MODEL, benchmark=meta, ks=ks,
+    config = dict(embedding=EMBEDDING_MODEL, benchmark=meta, ks=ks, rerank_threshold=None,
                   candidate_limits={str(k): Options(k=k).candidate_limit for k in ks},
                   strategies={s: asdict(o) for s, o in options.items()},
                   planner=workspace.config.label if online else "本地规则", skipped=skipped,

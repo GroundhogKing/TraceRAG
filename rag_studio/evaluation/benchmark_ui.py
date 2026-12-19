@@ -96,7 +96,7 @@ class Picker(QDialog):
     def open_package(self, path):
         self.path = path
         if hasattr(self, "switch"):
-            self.switch.setText("切换至旧版 v1.0" if path == BUNDLED else "切换至合并版 v2.0")
+            self.switch.setText("切换至旧版 v1.0" if path == BUNDLED else "切换至修订版 v2.1")
         self.pkg = None
         self.scope.clear()
         for btn in self.buttons.values():

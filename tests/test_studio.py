@@ -232,9 +232,12 @@ class StudioTests(unittest.TestCase):
                 AppConfig, "invoke", side_effect=['{"query":"内测安排"}', "通用说明"]) as invoke:
             answer = workspace.ask(question, True)
             self.assertGreater(answer.trace["unique"], 0)
-            self.assertFalse(answer.sources)
+            self.assertTrue(answer.sources)
+            self.assertEqual(answer.trace["ranks"][0]["score"], -10)
             self.assertTrue(answer.generated)
-            self.assertEqual(invoke.call_args.args[0][-1], ("human", question))
+            prompt = invoke.call_args.args[0][-1][1]
+            self.assertTrue(prompt.startswith(question))
+            self.assertIn(answer.sources[0].text, prompt)
         with patch.object(AppConfig, "invoke", return_value="六月 [1]") as invoke:
             answer = workspace.ask("内测安排", True, options=Options(False, False, False))
             self.assertTrue(answer.sources)

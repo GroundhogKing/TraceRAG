@@ -83,7 +83,16 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(pkg.select("full_400", "Kubernetes"), old.select("full_200"))
         self.assertEqual(len(pkg.select("full_400", "Kubernetes / cluster-administration")), 20)
         self.assertEqual(len(pkg.select("standard_200", "深度学习", "语义理解")), 25)
-        self.assertEqual(sum(len(v) for v in pkg.labels.values()), 580)
+        previous = read_package(BUNDLED.with_name("TraceRAG-Bench-Lite-v2.0.zip"))
+        self.assertEqual(pkg.version, "2.1")
+        self.assertEqual(pkg.docs, previous.docs)
+        self.assertEqual(pkg.subsets, previous.subsets)
+        self.assertEqual({u: q["question"] for u, q in pkg.questions.items()},
+                         {u: q["question"] for u, q in previous.questions.items()})
+        self.assertEqual(sum(len(v) for v in pkg.labels.values()), 620)
+        self.assertIn(["D19", 4, 3], pkg.labels["D19-S05"])
+        self.assertIn(["D33", 5, 2], pkg.labels["D37-K04"])
+        self.assertNotIn(["D33", 4, 2], pkg.labels["D37-K04"])
         # Use real parsing, Chroma and SQLite without running 1,188 embedding inferences.
         with patch("rag_studio.engine.SemanticEmbeddings") as model:
             model.return_value.embed_documents.side_effect = lambda texts: [[1., 0.]] * len(texts)
@@ -95,6 +104,8 @@ class BenchTests(unittest.TestCase):
         with ZipFile(BUNDLED) as z:
             self.assertIsNone(z.testzip())
             root = BUNDLED.stem + "/"
+            self.assertEqual(json.loads(z.read(root + "anchors.json")),
+                             {u: q["evidence"] for u, q in pkg.questions.items()})
             for size in pkg.sizes:
                 data = json.loads(z.read(root + "datasets/" + size + ".json"))
                 self.assertEqual(data["version"], 2)

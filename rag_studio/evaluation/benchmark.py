@@ -14,9 +14,9 @@ from ..llm import WorkspaceError
 from ..models import EMBEDDING_MODEL, RERANKER_MODEL
 from .storage import CATEGORIES, annotation, field, validate
 
-BUNDLED = ROOT / "benchmarks" / "TraceRAG-Bench-Lite-v2.0.zip"
+BUNDLED = ROOT / "benchmarks" / "TraceRAG-Bench-Lite-v2.1.zip"
 LEGACY = BUNDLED.with_name("TraceRAG-Bench-Lite-v1.0.zip")
-DOCUMENT_COUNTS = {"1.0": 20, "1.0-semantic": 20, "2.0": 40}
+DOCUMENT_COUNTS = {"1.0": 20, "1.0-semantic": 20, "2.0": 40, "2.1": 40}
 SETTINGS = dict(chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP, embedding=EMBEDDING_MODEL,
                 reranker=RERANKER_MODEL, parser="markdown-v1")
 LEGACY_SETTINGS = dict(SETTINGS, embedding="bge-small-zh-v1.5")
