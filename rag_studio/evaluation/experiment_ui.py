@@ -15,7 +15,7 @@ from ..widgets import help_icon, label
 from .editor import card, command, editor, listing, selector
 from .experiments import (STRATEGIES, calls_per_question, delete_experiment,
                           history, report, run_experiment)
-from .metrics import METRICS, summary
+from .metrics import METRICS, result_at, summary
 
 
 class Setup(QDialog):
@@ -152,8 +152,8 @@ class Setup(QDialog):
         elif not ready:
             self.estimate.setText("请填写名称，至少选择一种策略和一个 K 值。")
         else:
-            self.estimate.setText(f"{len(self.strategies)} 组策略  ·  最多 {self.count * len(self.strategies)} 次检索"
-                                  f"  ·  最多 {self.count * calls if self.online else 0} 次模型请求  ·  多个 K 共用检索结果")
+            self.estimate.setText(f"{len(self.strategies)} 组策略  ·  最多 {self.count * len(self.strategies) * len(self.ks)} 次检索"
+                                  f"  ·  最多 {self.count * calls if self.online else 0} 次模型请求  ·  每个 K 独立取 2K 候选")
 
 
 class Progress(QProgressDialog):
@@ -392,8 +392,10 @@ class Results(QDialog):
         index = max(0, self.table.currentRow())
         self.table.setCurrentCell(index, 0)
         self.table.blockSignals(False)
-        self.note.setText(f"各指标按成功检索的问题取平均，截断至 Top {self.k}。不足 K 条按空位计算。"
-                          "均时含查询优化及按需加载。有效题数不同时，请谨慎比较。")
+        limit = self.config.get("candidate_limits", {}).get(str(self.k))
+        mode = (f"Top {self.k} 独立排名，每路召回和融合后重排各最多 {limit} 条。均时含复用步骤的首次耗时。"
+                if limit else f"旧版记录，共用最大 K 的排名及耗时，截断至 Top {self.k}。")
+        self.note.setText(mode + "不足 K 条按空位计算。有效题数不同时，请谨慎比较。")
         self.select(index)
 
     def select(self, index, *_):
@@ -426,13 +428,14 @@ class Results(QDialog):
         if i < 0:
             return
         row = self.rows[i]
+        result = result_at(row, self.k)
         q = self.questions[row["id"]]
         lines = [q["category"] + "  ·  " + q["question"]]
-        lines += [f"耗时 {row['ms']:.1f} ms   ·   查询 " + " / ".join(row["queries"]),
+        lines += [f"耗时 {result['ms']:.1f} ms   ·   查询 " + " / ".join(row["queries"]),
                   "", f"检索排名  ·  Top {self.k}"]
-        for rank, hit in enumerate(row["hits"][:self.k], 1):
+        for rank, hit in enumerate(result["hits"][:self.k], 1):
             lines.append(f"#{rank}  {hit['name']}  ·  片段 {hit['chunk']}")
-        if not row["hits"]:
+        if not result["hits"]:
             lines.append("未返回片段")
         lines += ["", "标准证据"]
         for e, (_, chunk, grade) in zip(q["evidence"], q["mapped"]):

@@ -33,6 +33,10 @@ class Options:
             raise ValueError("RRF 常数需为 0 至 999 的整数")
 
     @property
+    def candidate_limit(self):
+        return 2 * self.k
+
+    @property
     def fusion_summary(self):
         return f"加权 RRF   ·   BM25 {self.bm25_weight:g}   ·   向量 {self.dense_weight:g}   ·   C = {self.rrf_c}"
 
@@ -174,10 +178,27 @@ def display_steps(trace):
     return steps
 
 
-def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=None):
+def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=None, cache=None):
     from .engine import Source, WorkspaceError
     start = last = perf_counter()
-    trace = dict(options=asdict(options), preset=options.preset, question=question, steps=[])
+    limit = options.candidate_limit
+    trace = dict(options=asdict(options), preset=options.preset, question=question, steps=[],
+                 candidate_limit=limit, reused_ms=0.0, reused_pairs=0)
+
+    def reuse(key, operation):
+        # Only shared inside a single experiment question on a fixed index.
+        if cache is None:
+            return operation()
+        if key in cache:
+            value, ms = cache[key]
+            trace["reused_ms"] += ms
+            if key[0] == "rerank":
+                trace["reused_pairs"] += 1
+            return value
+        before = perf_counter()
+        value = operation()
+        cache[key] = value, (perf_counter() - before) * 1000
+        return value
 
     def step(title, detail):
         nonlocal last
@@ -204,7 +225,8 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
     docs = {}
     dense_only = method == "dense" or not params.bm25_weight
     if dense_only:
-        sample = workspace.store.get(where=where, limit=1, include=["metadatas"])["metadatas"]
+        sample = reuse(("sample", scope), lambda: workspace.store.get(
+            where=where, limit=1, include=["metadatas"])["metadatas"])
         first = sample[0] if sample else None
     else:
         if workspace.sparse is None or workspace.sparse[0] != cache_key:
@@ -231,14 +253,16 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
     for query in queries:
         dense = []
         if method != "bm25" and params.dense_weight:
-            for doc, distance in workspace.store.similarity_search_with_score(query, k=12, filter=where):
+            matches = reuse(("dense", query, limit), lambda: workspace.store.similarity_search_with_score(
+                query, k=limit, filter=where))
+            for doc, distance in matches:
                 meta = doc.metadata
                 if 1 - distance >= 0.40:
                     key = meta["document_id"], meta["chunk"]
                     dense.append(key)
                     if dense_only:
                         docs[key] = meta, doc.page_content
-        sparse = corpus.search(query, 12) if not dense_only else []
+        sparse = reuse(("bm25", query, limit), lambda: corpus.search(query, limit)) if not dense_only else []
         dense_count += len(dense)
         sparse_count += len(sparse)
         for hits, weight in ((dense, params.dense_weight), (sparse, params.bm25_weight)):
@@ -249,18 +273,23 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
     detail = f"语义 {dense_count} 条  ·  BM25 {sparse_count} 条" if method == "hybrid" else f"命中 {dense_count + sparse_count} 条"
     if method != "hybrid" and fusion:
         stage += "与多查询 RRF 融合"
-    detail += f"  →  去重后 {len(scores)} 条"
+    detail += f"  →  去重后 {len(scores)} 条  ·  每次每路上限 {limit}"
     if method != "bm25" and params.dense_weight:
         trace["embedding"] = EMBEDDING_MODEL
         detail += f"  ·  {EMBEDDING_MODEL}"
     if method == "hybrid":
         detail += "\n" + params.fusion_summary
     step(stage, detail)
-    candidates = [key for key, _ in scores.most_common(20)]
+    candidates = [key for key, _ in scores.most_common(limit)]
     ranked = candidates
     logits = {}
     if options.rerank and candidates:
-        logits = dict(zip(candidates, rerank(queries[0], [docs[c][0]["name"] + "\n" + docs[c][1] for c in candidates])))
+        texts = [docs[c][0]["name"] + "\n" + docs[c][1] for c in candidates]
+        if cache is None:
+            logits = dict(zip(candidates, rerank(queries[0], texts)))
+        else:
+            for key, text in zip(candidates, texts):
+                logits[key] = reuse(("rerank", queries[0], text), lambda: rerank(queries[0], [text])[0])
         ranked = sorted((c for c in candidates if logits[c] >= -4), key=logits.get, reverse=True)
     selected = ranked[:options.k]
     detail = ("BGE 交叉编码器" if candidates else "无候选片段") if options.rerank else "关闭，沿用初始排名"

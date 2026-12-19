@@ -26,9 +26,14 @@ def scores(relevant, ranking, k):
     )))
 
 
+def result_at(row, k):
+    """Legacy experiments stored a single ranking for all K values."""
+    return row["by_k"][str(k)] if "by_k" in row else row
+
+
 def summary(rows, k):
     valid = [r for r in rows if not r.get("error")]
     if not valid:
         return {}
     values = {name: fmean(r["scores"][str(k)][name] for r in valid) for name in METRICS}
-    return dict(values, ms=fmean(r["ms"] for r in valid), count=len(valid))
+    return dict(values, ms=fmean(result_at(r, k)["ms"] for r in valid), count=len(valid))

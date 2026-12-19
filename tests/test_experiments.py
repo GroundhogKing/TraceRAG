@@ -90,6 +90,28 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(cfg["questions"][0]["mapped"][0][1], self.source.chunk)
         self.assertEqual(summary(groups["纯 BM25"], 5)["Recall"], 1)
 
+    def test_independent_candidate_limits(self):
+        from types import SimpleNamespace
+        chunks = self.w.chunks(self.entry.document_id)
+        docs = [SimpleNamespace(metadata=vars(c), page_content=c.text) for c in chunks]
+        keys = [(c.document_id, c.chunk) for c in chunks]
+        weights = {c.name + "\n" + c.text: i for i, c in enumerate(chunks)}
+        with patch.object(self.w.store, "similarity_search_with_score",
+                          side_effect=lambda q, k, filter: [(d, 0) for d in docs[:k]]) as dense, \
+                patch("rag_studio.retrieval.BM25.search", side_effect=lambda q, n: keys[:n]) as sparse, \
+                patch("rag_studio.retrieval.rerank", side_effect=lambda q, texts: [weights[t] for t in texts]) as rank:
+            exp = self.execute(["混合", "混合 + 重排"])
+        _, cfg, groups = report(self.store, exp)
+        self.assertEqual(cfg["candidate_limits"], {"1": 2, "3": 6, "5": 10})
+        self.assertEqual([call.kwargs["k"] for call in dense.call_args_list], [2, 6, 10])
+        self.assertEqual([call.args[1] for call in sparse.call_args_list], [2, 6, 10])
+        self.assertEqual(rank.call_count, min(10, len(chunks)))
+        by_k = groups["混合 + 重排"][0]["by_k"]
+        self.assertEqual(by_k["1"]["hits"][0]["chunk"], chunks[1].chunk)
+        self.assertEqual(by_k["3"]["hits"][0]["chunk"], chunks[5].chunk)
+        self.assertEqual(by_k["3"]["reused_pairs"], 2)
+        self.assertEqual(summary(groups["混合 + 重排"], 1)["ms"], by_k["1"]["ms"])
+
     def test_cancel(self):
         def cancel(done, total, name):
             if done == 1:

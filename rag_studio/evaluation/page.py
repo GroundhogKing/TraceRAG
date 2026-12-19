@@ -9,6 +9,7 @@ from ..llm import WorkspaceError
 from ..widgets import label, symbol
 from .automation import launch
 from .experiment_ui import launch_experiment, show_results
+from .tuning_ui import launch_tuning
 from .editor import QuestionDialog, card, command, listing
 from .exchange import export_dataset, import_dataset
 from .benchmark_ui import evidence, launch_benchmark
@@ -48,6 +49,8 @@ class EvaluationPage(QWidget):
         ai.addWidget(self.generate)
         ai.addWidget(self.annotate)
         ai.addStretch()
+        self.tuning = command("自动调优", lambda: launch_tuning(self, transfer), "tag", "sliders")
+        ai.addWidget(self.tuning)
         self.experiments = command("测试记录", lambda: show_results(self), "", "document")
         self.experiment = command("新建检索测试", lambda: launch_experiment(self), "primary", "evaluation")
         ai.addWidget(self.experiments)

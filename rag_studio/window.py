@@ -819,14 +819,18 @@ class StudioWindow(QMainWindow, ConversationPanel):
     def retrieval_settings(self):
         dialog = SettingsDialog(self, self.options)
         if dialog.exec():
-            try:
-                self.history.save_options(dialog.options())
-            except sqlite3.Error:
-                self.show_notice("保存失败", "请检查磁盘空间和访问权限。")
-                return
-            self.options = dialog.options()
-            self.strategy.setText(self.options.title)
-            self.update_mode()
+            self.apply_options(dialog.options())
+
+    def apply_options(self, options):
+        try:
+            self.history.save_options(options)
+        except sqlite3.Error:
+            self.show_notice("保存失败", "请检查磁盘空间和访问权限。")
+            return False
+        self.options = options
+        self.strategy.setText(self.options.title)
+        self.update_mode()
+        return True
 
     def prompt_settings(self):
         dialog = PromptDialog(self, self.prompts)

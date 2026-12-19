@@ -95,7 +95,7 @@ def delete_experiment(store, experiment):
         db.execute("DELETE FROM experiments WHERE id=?", (experiment,))
 
 
-def evaluate_one(workspace, q, grades, opts, ks, online, plans):
+def evaluate_one(workspace, q, grades, opts, ks, online, plans, cache, stop):
     # Share the exact same queries across reranking variants, including planning cost.
     flags = (opts.rewrite, opts.multi)
     if flags not in plans:
@@ -105,18 +105,39 @@ def evaluate_one(workspace, q, grades, opts, ks, online, plans):
     prepared, planning_ms = plans[flags]
     if online and any(flags) and prepared[1] != workspace.config.label:
         raise WorkspaceError("模型查询优化失败，未使用本地回退结果。")
-    sources, trace, start, end = retrieve(workspace, q["question"], None, (), opts, False, prepared=prepared)
-    ms = (end - start) * 1000 + planning_ms
-    ranking = [(s.document_id, s.chunk) for s in sources]
-    return dict(ms=ms, planning_ms=planning_ms, queries=trace["queries"],
-                hits=[dict(name=s.name, doc=s.document_id, chunk=s.chunk, relevance=grades.get(key, 0))
-                      for s, key in zip(sources, ranking)],
-                scores={str(k): scores(grades, ranking, k) for k in ks})
+    row = dict(planning_ms=planning_ms, queries=prepared[0], by_k={}, scores={})
+    for k in ks:
+        if stop.is_set():
+            return None
+        sources, trace, start, end = retrieve(workspace, q["question"], None, (), replace(opts, k=k),
+                                              False, prepared=prepared, cache=cache)
+        ranking = [(s.document_id, s.chunk) for s in sources]
+        hits = [dict(name=s.name, doc=s.document_id, chunk=s.chunk, relevance=grades.get(key, 0))
+                for s, key in zip(sources, ranking)]
+        # Charge each strategy for shared work, including its original inference time.
+        row["by_k"][str(k)] = dict(hits=hits, ms=(end-start)*1000 + planning_ms + trace["reused_ms"],
+                                    reused_ms=trace["reused_ms"], reused_pairs=trace["reused_pairs"])
+        row["scores"][str(k)] = scores(grades, ranking, k)
+    return row
+
+
+def prepare_dataset(workspace, store, dataset, stop):
+    snapshot = store.snapshot(dataset)
+    meta = store.benchmark(dataset)
+    if meta:
+        if digest(snapshot["questions"]) != meta["questions_sha256"]:
+            raise WorkspaceError("基准题集已变化，请重新加载。")
+        workspace, meta = experiment_workspace(store, workspace.config, meta)
+    valid, skipped = resolve(workspace, snapshot["questions"], stop)
+    if meta and skipped:
+        raise WorkspaceError("基准证据与索引不一致，已停止测试。")
+    return workspace, snapshot, meta, valid, skipped
 
 
 def run_experiment(workspace, store, dataset, name, strategies, ks, online, stop, progress, *, fusion=None):
     if not name.strip() or not strategies or not ks or not all(1 <= k <= 8 for k in ks):
         raise WorkspaceError("请填写测试名称，选择策略与 Top K。")
+    ks = sorted(set(ks))
     options = {}
     for strategy in strategies:
         base = STRATEGIES[strategy]
@@ -127,19 +148,13 @@ def run_experiment(workspace, store, dataset, name, strategies, ks, online, stop
     online = bool(online and calls_per_question(strategies))
     if online:
         workspace.config.validate()
-    snapshot = store.snapshot(dataset)
-    meta = store.benchmark(dataset)
-    if meta:
-        if digest(snapshot["questions"]) != meta["questions_sha256"]:
-            raise WorkspaceError("基准题集已变化，请重新加载。")
-        workspace, meta = experiment_workspace(store, workspace.config, meta)
-    valid, skipped = resolve(workspace, snapshot["questions"], stop)
+    workspace, snapshot, meta, valid, skipped = prepare_dataset(workspace, store, dataset, stop)
     if stop.is_set():
         return None
-    if meta and skipped:
-        raise WorkspaceError("基准证据与索引不一致，已停止测试。")
     total = len(valid) * len(options)
-    config = dict(embedding=EMBEDDING_MODEL, benchmark=meta, ks=sorted(set(ks)), strategies={s: asdict(o) for s, o in options.items()},
+    config = dict(embedding=EMBEDDING_MODEL, benchmark=meta, ks=ks,
+                  candidate_limits={str(k): Options(k=k).candidate_limit for k in ks},
+                  strategies={s: asdict(o) for s, o in options.items()},
                   planner=workspace.config.label if online else "本地规则", skipped=skipped,
                   documents=[asdict(doc) for doc in workspace.library()],
                   questions=[dict(q, mapped=[[doc, chunk, g] for (doc, chunk), g in grades.items()])
@@ -153,7 +168,7 @@ def run_experiment(workspace, store, dataset, name, strategies, ks, online, stop
         detail = ""
         order = list(options)
         for i, (q, grades) in enumerate(valid):
-            plans = {}
+            plans, cache = {}, {}
             # Rotate execution order so one strategy does not always run first.
             offset = i % len(order)
             for strategy in order[offset:] + order[:offset]:
@@ -163,7 +178,9 @@ def run_experiment(workspace, store, dataset, name, strategies, ks, online, stop
                 if stop.is_set():
                     break
                 try:
-                    row = evaluate_one(workspace, q, grades, options[strategy], ks, online, plans)
+                    row = evaluate_one(workspace, q, grades, options[strategy], ks, online, plans, cache, stop)
+                    if row is None:
+                        break
                 except Exception as exc:
                     message = str(exc) if isinstance(exc, WorkspaceError) else type(exc).__name__
                     row = dict(error=message)

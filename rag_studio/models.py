@@ -58,6 +58,8 @@ class SemanticEmbeddings(Embeddings):
 
 
 def rerank(question, texts):
-    pairs = [(question[:300], text) for text in texts]
-    return [float(x) for batch in encoder(RERANKER_MODEL).run(pairs) for x in batch[:, 0]]
+    # Single pairs avoid padding and keep dynamic quantization independent of
+    # the other candidates, so a score is reusable across cutoffs and strategies.
+    model = encoder(RERANKER_MODEL)
+    return [float(next(model.run([(question[:300], text)]))[0, 0]) for text in texts]
 
