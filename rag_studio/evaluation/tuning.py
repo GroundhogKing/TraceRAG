@@ -132,7 +132,7 @@ def tune(workspace, store, dataset, options, objective, stop, progress, *, metho
                 caches[q["id"]] = plan(workspace, q["question"], (), opt, False), {}
             prepared, cache = caches[q["id"]]
             sources, *_ = retrieve(workspace, q["question"], None, (), opt, False,
-                                   prepared=prepared, cache=cache)
+                                   prepared=prepared, cache=cache, capture=False)
             ranking = [(s.document_id, s.chunk) for s in sources]
             for name, value in scores(grades, ranking, opt.k).items():
                 sums[name] += value

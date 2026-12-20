@@ -178,7 +178,8 @@ def display_steps(trace):
     return steps
 
 
-def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=None, cache=None):
+def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=None, cache=None,
+             capture=True):
     from .engine import Source, WorkspaceError
     start = last = perf_counter()
     limit = options.candidate_limit
@@ -249,6 +250,7 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
     trace["steps"].extend(query_steps(trace, planner, round((last - plan_start) * 1000, 2)))
     fusion = method == "hybrid" or len(queries) > 1
     scores = Counter()
+    routes = []
     dense_count = sparse_count = 0
     for query in queries:
         dense = []
@@ -265,6 +267,8 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
         sparse = reuse(("bm25", query, limit), lambda: corpus.search(query, limit)) if not dense_only else []
         dense_count += len(dense)
         sparse_count += len(sparse)
+        if capture:
+            routes.append((dense, sparse))
         for hits, weight in ((dense, params.dense_weight), (sparse, params.bm25_weight)):
             for rank, key in enumerate(hits, 1):
                 if key in docs:
@@ -294,6 +298,20 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
     selected = ranked[:options.k]
     detail = ("BGE 交叉编码器" if candidates else "无候选片段") if options.rerank else "关闭，沿用初始排名"
     step("重排序", f"{detail}  ·  {len(candidates)} 个候选  →  选取 {len(selected)} 个")
+    if capture:
+        # Store each candidate once, in initial order. Route lists point into
+        # this order, so multi-query experiments need no duplicate texts.
+        order = [key for key, _ in scores.most_common()]
+        positions = {key: i for i, key in enumerate(order)}
+        trace["path"] = dict(
+            documents={key[0]: docs[key][0]["name"] for key in order},
+            initial=order, limit=limit,
+            routes=[[[positions[key] for key in channel if key in positions]
+                     for channel in pair] for pair in routes],
+            dense=method != "bm25" and bool(params.dense_weight), sparse=not dense_only,
+            rrf=[round(scores[key], 6) for key in order] if fusion else None,
+            bge=[round(logits[key], 3) for key in candidates] if options.rerank else None,
+            final=[positions[key] for key in ranked])
     sources = []
     trace["ranks"] = []
     for key in selected:

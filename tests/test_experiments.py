@@ -18,11 +18,40 @@ from rag_studio.evaluation.experiments import (STRATEGIES, calls_per_question, r
 from rag_studio.evaluation.metrics import scores, summary
 from rag_studio.evaluation.storage import DatasetStore, annotation
 from rag_studio.evaluation.experiment_ui import Setup, Results
+from rag_studio.evaluation.comparison import Comparison, paired
+from rag_studio.rankings import CandidateDialog, diagnose
 from rag_studio.style import STYLESHEET
 from rag_studio.window import StudioWindow
 
 
 class MetricsTests(unittest.TestCase):
+    def test_pairing_and_legacy_diagnosis(self):
+        q = dict(id="1", question="问题", mapped=[["doc", 1, 3]],
+                 evidence=[dict(document="资料", text="证据")])
+        left = dict(questions=[q])
+        right = dict(questions=[dict(q, id="2")])
+        a, b = [dict(id="1")], [dict(id="2")]
+        self.assertEqual(paired(left, right, a, b), [(a[0], b[0])])
+        self.assertFalse(paired(left, right, a, [dict(id="2", error="失败")]))
+        right["questions"].append(q)
+        self.assertFalse(paired(left, right, a, b))
+        right["questions"] = [dict(q, id="2", mapped=[["doc", 1, 2]])]
+        self.assertFalse(paired(left, right, a, b))
+        legacy = diagnose(dict(hits=[dict(doc="doc", chunk=1)]), q, 1)
+        self.assertIn("缺少阶段快照", legacy[0])
+        self.assertIn("入选 #1", legacy[1])
+
+    def test_cut_and_missing(self):
+        path = dict(initial=[["d", 1], ["d", 2], ["d", 3]], limit=2, final=[0, 1],
+                    dense=True, sparse=True, routes=[[[0, 1], [2]], [[2], [0]]],
+                    bge=None, rrf=[.2, .1, .05])
+        q = dict(mapped=[["d", n, 2] for n in (2, 3, 4)], evidence=[dict(document="资料")]*3)
+        lines = diagnose(dict(path=path, hits=[]), q, 1)
+        self.assertIn("排名未进", lines[0])
+        self.assertIn("候选截断", lines[1])
+        self.assertIn("Q2 #1", lines[1])
+        self.assertIn("均未返回", lines[2])
+
     def test_graded_ranking(self):
         result = scores({"a": 3, "b": 2, "c": 1}, ["d", "a", "a", "b"], 5)
         self.assertAlmostEqual(result["Recall"], 2/3)
@@ -108,6 +137,10 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual([call.args[1] for call in sparse.call_args_list], [2, 6, 10])
         self.assertEqual(rank.call_count, min(10, len(chunks)))
         by_k = groups["混合 + 重排"][0]["by_k"]
+        self.assertEqual(by_k["1"]["path"]["final"], [1, 0])
+        self.assertEqual(by_k["1"]["path"]["routes"], [[[0, 1], [0, 1]]])
+        question = dict(mapped=[[*keys[0], 3]], evidence=[dict(document="README")])
+        self.assertIn("重排后跌出", diagnose(by_k["1"], question, 1)[0])
         self.assertEqual([len(by_k[k]["hits"]) for k in ("1", "3", "5")], [1, 3, 5])
         self.assertEqual(by_k["1"]["hits"][0]["chunk"], chunks[1].chunk)
         self.assertEqual(by_k["3"]["hits"][0]["chunk"], chunks[5].chunk)
@@ -240,7 +273,56 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(view.config["strategies"]["纯 BM25"]["rrf_c"], 60)
         self.assertEqual(win.options.rrf_c, 10)
         self.assertIn("C = 8", view.status.text())
+        view.filter_box.setCurrentIndex(3)
+        self.assertEqual(len(view.rows), 3)
+        self.assertTrue(view.candidates.isEnabled())
         snapshot(view, "experiment_results")
+        comparison = Comparison(view)
+        comparison.strategy.setCurrentText("混合 + 重排")
+        comparison.show()
+        self.assertEqual(len(comparison.pairs), 3)
+        snapshot(comparison, "comparison")
+        # Force both directions even when all README questions rank first.
+        scores_a = [a["scores"]["5"] for a, b in comparison.pairs]
+        scores_b = [b["scores"]["5"] for a, b in comparison.pairs]
+        with patch.dict(scores_a[0], Recall=0), patch.dict(scores_b[0], Recall=1), \
+                patch.dict(scores_a[1], Recall=1), patch.dict(scores_b[1], Recall=.5), \
+                patch.dict(scores_a[2], Recall=1), patch.dict(scores_b[2], Recall=1):
+            comparison.refresh()
+            self.assertEqual(comparison.table.item(2, 1).text(), "+16.7 个百分点")
+            for direction in (1, 2, 3):
+                comparison.trend.setCurrentIndex(direction)
+                self.assertEqual(comparison.rows, [comparison.pairs[direction-1]])
+        comparison.close()
+        row = view.groups["混合 + 重排"][0]
+        candidate = CandidateDialog(view, row["by_k"]["1"]["path"], row["queries"], 1,
+                                    view.questions[row["id"]]["mapped"])
+        candidate.show()
+        snapshot(candidate, "candidates")
+        candidate.close()
+        other = self.execute(["纯 BM25"])
+        small = run_experiment(self.w, self.store, self.key, "仅 Top 1", ["纯向量"], [1],
+                               False, self.stop, Mock())
+        cross = Comparison(view)
+        cross.runs.setCurrentIndex(cross.runs.findData(other))
+        self.assertEqual(len(cross.pairs), 3)
+        self.assertEqual(cross.strategy.currentText(), "纯 BM25")
+        cross.runs.setCurrentIndex(cross.runs.findData(small))
+        self.assertIn("未测试 Top 5", cross.status.text())
+        self.assertFalse(cross.rows)
+        self.assertFalse(cross.buttons[0].isEnabled())
+        cross.close()
+        sample = view.rows[0]
+        saved_path = sample["by_k"]["5"].pop("path")
+        original = sample["scores"]["5"]["Recall"]
+        sample["scores"]["5"]["Recall"] = .5
+        view.filter_box.setCurrentIndex(1)
+        self.assertIn(sample, view.rows)
+        self.assertFalse(view.candidates.isEnabled())
+        self.assertIn("缺少阶段快照", view.detail.toPlainText())
+        sample["scores"]["5"]["Recall"] = original
+        sample["by_k"]["5"]["path"] = saved_path
+        view.filter_box.setCurrentIndex(0)
         self.assertEqual(view.table.rowCount(), 10)
         header = view.table.horizontalHeader()
         self.assertEqual(len(header.findChildren(QLabel, "featureHelp")), 5)

@@ -115,7 +115,8 @@ def evaluate_one(workspace, q, grades, opts, ks, online, plans, cache, stop):
         hits = [dict(name=s.name, doc=s.document_id, chunk=s.chunk, relevance=grades.get(key, 0))
                 for s, key in zip(sources, ranking)]
         # Charge each strategy for shared work, including its original inference time.
-        row["by_k"][str(k)] = dict(hits=hits, ms=(end-start)*1000 + planning_ms + trace["reused_ms"],
+        row["by_k"][str(k)] = dict(hits=hits, path=trace.get("path"),
+                                    ms=(end-start)*1000 + planning_ms + trace["reused_ms"],
                                     reused_ms=trace["reused_ms"], reused_pairs=trace["reused_pairs"])
         row["scores"][str(k)] = scores(grades, ranking, k)
     return row

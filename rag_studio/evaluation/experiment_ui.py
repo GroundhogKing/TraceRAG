@@ -9,6 +9,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QGridLayout, QHBoxLay
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..models import EMBEDDING_MODEL
+from ..rankings import show_candidates
+from .comparison import Comparison, describe_result
 from ..fusion_ui import FusionControls
 from ..retrieval import Options, rrf_term
 from ..widgets import help_icon, label
@@ -274,6 +276,7 @@ class Results(QDialog):
         self.cutoff = selector("Top K", "sliders")
         self.cutoff.setFixedWidth(126)
         bar.addWidget(self.cutoff)
+        bar.addWidget(command("实验对比", self.compare, "primary", "evaluation"))
         box.addLayout(bar)
         self.status = label("", "notice", True)
         box.addWidget(self.status)
@@ -306,15 +309,21 @@ class Results(QDialog):
         self.note = label("", "fine", True)
         box.addWidget(self.note)
         line = QHBoxLayout()
+        self.filter_box = selector("证据命中情况", "sliders")
+        self.filter_box.addItems(["完全未命中", "部分命中", "全部证据命中", "全部问题"])
+        self.filter_box.setFixedWidth(172)
+        line.addWidget(self.filter_box)
         self.misses = label("", "subhead")
         line.addWidget(self.misses, 1)
+        self.candidates = command("候选排名", self.inspect, "tag")
+        line.addWidget(self.candidates)
         self.skips = command("查看跳过原因", self.show_skips, "tag")
         line.addWidget(self.skips)
         box.addLayout(line)
         columns = QHBoxLayout()
         self.items = listing()
         columns.addWidget(self.items, 2)
-        self.detail = editor("选择未命中问题查看检索排名与标准证据", "")
+        self.detail = editor("选择问题查看检索排名与标准证据", "")
         self.detail.setReadOnly(True)
         columns.addWidget(self.detail, 3)
         box.addLayout(columns, 2)
@@ -326,6 +335,7 @@ class Results(QDialog):
         self.runs.currentIndexChanged.connect(self.load)
         self.cutoff.currentIndexChanged.connect(self.refresh)
         self.table.currentCellChanged.connect(self.select)
+        self.filter_box.currentIndexChanged.connect(lambda: self.select(self.table.currentRow()))
         self.items.currentRowChanged.connect(self.describe)
         self.reload(key)
 
@@ -403,14 +413,23 @@ class Results(QDialog):
             return
         results = self.groups[self.names[index]]
         valid = [r for r in results if not r.get("error")]
-        self.rows = [r for r in valid if not r["scores"][str(self.k)]["Hit Rate"]]
-        self.misses.setText(f"未命中问题  ·  {len(self.rows)} 题")
+        mode = self.filter_box.currentIndex()
+        self.rows = []
+        partial = 0
+        for row in valid:
+            score = row["scores"][str(self.k)]
+            group = 0 if not score["Hit Rate"] else 1 if score["Recall"] < 1 else 2
+            partial += group == 1
+            if mode in (group, 3):
+                self.rows.append(row)
+        self.misses.setText(f"{len(self.rows)} / {len(valid)} 题   ·   部分命中 {partial} 题")
         self.issues = [f"跳过  ·  {q['reason']}  ·  {q['question']}" for q in self.config["skipped"]]
         self.issues.extend(f"失败  ·  {r['error']}  ·  {self.questions[r['id']]['question']}"
                            for r in results if r.get("error"))
         self.skips.setEnabled(bool(self.issues))
         self.skips.setText("查看跳过与失败原因" if len(valid) < len(results) else "查看跳过原因")
         self.items.clear()
+        self.candidates.setEnabled(False)
         self.detail.clear()
         self.items.setVisible(bool(self.rows))
         for r in self.rows:
@@ -420,7 +439,8 @@ class Results(QDialog):
         if self.rows:
             self.items.setCurrentRow(0)
         elif valid:
-            self.detail.setPlainText(f"Top {self.k} 下，成功执行的 {len(valid)} 道题全部命中。")
+            self.detail.setPlainText(f"Top {self.k} 下，成功执行的 {len(valid)} 道题全部命中至少一条标准证据。"
+                                     if mode == 0 else "当前筛选条件下没有问题。")
         else:
             self.detail.setPlainText("本组暂无成功执行的检索，请查看测试状态。")
 
@@ -430,17 +450,18 @@ class Results(QDialog):
         row = self.rows[i]
         result = result_at(row, self.k)
         q = self.questions[row["id"]]
-        lines = [q["category"] + "  ·  " + q["question"]]
-        lines += [f"耗时 {result['ms']:.1f} ms   ·   查询 " + " / ".join(row["queries"]),
-                  "", f"检索排名  ·  Top {self.k}"]
-        for rank, hit in enumerate(result["hits"][:self.k], 1):
-            lines.append(f"#{rank}  {hit['name']}  ·  片段 {hit['chunk']}")
-        if not result["hits"]:
-            lines.append("未返回片段")
-        lines += ["", "标准证据"]
-        for e, (_, chunk, grade) in zip(q["evidence"], q["mapped"]):
-            lines.append(f"{e['document']}  ·  片段 {chunk}  ·  等级 {grade}\n{e['text']}")
-        self.detail.setPlainText("\n".join(lines))
+        self.candidates.setEnabled(bool(result.get("path")))
+        self.detail.setPlainText(describe_result(row, q, self.k))
+
+    def inspect(self):
+        row = self.rows[self.items.currentRow()]
+        show_candidates(self, result_at(row, self.k)["path"], row["queries"], self.k,
+                        self.questions[row["id"]]["mapped"])
+
+    def compare(self):
+        dialog = Comparison(self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def show_skips(self):
         dialog = QDialog(self)

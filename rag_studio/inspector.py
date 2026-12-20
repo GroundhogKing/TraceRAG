@@ -2,6 +2,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout, QProgressBar
 from .widgets import Stepper, help_icon, label, panel, button, scroll_column
 from .fusion_ui import FusionControls
+from .rankings import show_candidates
 from .retrieval import Options, METHODS, PRESETS, display_steps
 
 FEATURES = (
@@ -136,6 +137,11 @@ class TraceDialog(QDialog):
         box.setSpacing(10)
         top = QHBoxLayout()
         top.addWidget(label("检索过程", "title"), 1)
+        if trace.get("path"):
+            candidates = button("候选排名", role="tag")
+            candidates.clicked.connect(lambda: show_candidates(self, trace["path"], trace["queries"],
+                                                               trace["options"]["k"]))
+            top.addWidget(candidates)
         if "ttft_ms" in trace:
             top.addWidget(label(f"首字延迟  {trace['ttft_ms']:,.1f} ms", "subhead"))
         top.addWidget(label(f"总耗时  {trace['ms']:,.1f} ms", "subhead"))
