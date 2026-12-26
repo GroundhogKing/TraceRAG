@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import hashlib
+import os
 import requests
 
 MODELS = {"bge-m3":"4de13258303883538bd53b696b452bf8099f0858",
@@ -9,7 +10,7 @@ MODELS = {"bge-m3":"4de13258303883538bd53b696b452bf8099f0858",
 
 def fetch(name):
     revision = MODELS[name]
-    root = Path(__file__).resolve().parent / "data/models" / name
+    root = Path(os.getenv("TRACERAG_MODEL_DIR") or Path(__file__).resolve().parent / "data/models") / name
     root.mkdir(parents=True, exist_ok=True)
     base = "https://huggingface.co/"
     repo = "Xenova/" + name
@@ -40,6 +41,10 @@ def fetch(name):
         tmp.replace(target)
         print("Saved",target,flush=True)
 
-if __name__ == "__main__":
+def install():
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(fetch, MODELS))
+
+
+if __name__ == "__main__":
+    install()

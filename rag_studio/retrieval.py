@@ -230,10 +230,13 @@ def retrieve(workspace, question, scope, history, options, use_llm, *, prepared=
             where=where, limit=1, include=["metadatas"])["metadatas"])
         first = sample[0] if sample else None
     else:
-        if workspace.sparse is None or workspace.sparse[0] != cache_key:
+        # A concurrent desktop or MCP search may replace the shared cache.
+        snapshot = workspace.sparse
+        if snapshot is None or snapshot[0] != cache_key:
             records = workspace.store.get(where=where, include=["documents", "metadatas"])
-            workspace.sparse = cache_key, BM25(records)
-        corpus = workspace.sparse[1]
+            snapshot = cache_key, BM25(records)
+            workspace.sparse = snapshot
+        corpus = snapshot[1]
         docs = corpus.docs
         first = next(iter(docs.values()))[0] if docs else None
     trace["scope"] = base.title if base else (first["name"] if scope and first else "全部资料")

@@ -61,6 +61,10 @@ def icon(name: str, color: str = ACCENT, size: int = 18) -> QIcon:
     elif name == "spark":
         line((12, 3), (14.7, 9.3), (21, 12), (14.7, 14.7), (12, 21),
              (9.3, 14.7), (3, 12), (9.3, 9.3), (12, 3))
+    elif name == "server":
+        for y in (4, 14):
+            painter.drawRoundedRect(QRectF(3, y, 18, 6), 1.5, 1.5)
+            line((6, y + 3), (8, y + 3))
     elif name == "sliders":
         line((4, 7), (8, 7))
         line((12, 7), (20, 7))
@@ -273,9 +277,9 @@ class _StepControls:
 
 
 class Stepper(_StepControls, QSpinBox):
-    def __init__(self, minimum, maximum, value, name="最多返回片段数"):
+    def __init__(self, minimum, maximum, value, name="最多返回片段数", *, width=116):
         super().__init__()
-        self.configure(minimum, maximum, value, name, 116)
+        self.configure(minimum, maximum, value, name, width)
 
 
 class WeightStepper(_StepControls, QDoubleSpinBox):

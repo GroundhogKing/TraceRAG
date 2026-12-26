@@ -359,6 +359,10 @@ class StudioTests(unittest.TestCase):
             self.wait_idle(win)
             self.assertIn("empty.txt", notice.call_args.args[1])
         self.assertEqual(win.knowledge.rows.count(), 2)
+        if os.getenv("SAVE_PREVIEW"):
+            win.resize(1040, 710)
+            QTest.qWait(100)
+            win.grab().save(str(README.parent / "docs/images/knowledge.png"))
         self.assertEqual(len(win.entries), 2)
         win.knowledge.controls[1].click()
         self.assertEqual(len(win.bases[key].documents), 1)

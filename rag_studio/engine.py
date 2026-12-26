@@ -5,7 +5,8 @@ import unicodedata
 from collections import Counter
 from itertools import groupby
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, wraps
+from threading import Lock
 from hashlib import sha256
 from .parsing import SUPPORTED_TYPES, parse
 from .archive import Archive
@@ -110,11 +111,21 @@ def terms(text: str) -> list[str]:
     return result
 
 
+def index_write(operation):
+    """Keep MCP reads outside partially written imports and rollback."""
+    @wraps(operation)
+    def locked(self, *args, **kwargs):
+        with self.index_lock:
+            return operation(self, *args, **kwargs)
+    return locked
+
+
 class Workspace:
     def __init__(self, config: AppConfig, index_dir: Path = ROOT / "data" / "chroma"):
         self.config = config
         self.index_dir = index_dir
         self.archive = Archive(index_dir)
+        self.index_lock = Lock()
         self.sparse = None
         self.progress = None
 
@@ -158,14 +169,18 @@ class Workspace:
             marker.touch()
         return store
 
-    def library(self) -> list[LibraryEntry]:
-        metadata = self.store.get(include=["metadatas"])["metadatas"] or []
+    def library(self, *, documents=None) -> list[LibraryEntry]:
+        if documents is not None and not documents:
+            return []
+        where = {"document_id": {"$in": list(documents)}} if documents else None
+        metadata = self.store.get(where=where, include=["metadatas"])["metadatas"] or []
         counts = Counter((item["document_id"], item["name"]) for item in metadata)
         return sorted(
             (LibraryEntry(document_id, name, count) for (document_id, name), count in counts.items()),
             key=lambda entry: entry.name.casefold(),
         )
 
+    @index_write
     def import_files(self, files: list[Path], vision=None, *, base_id=None) -> ImportReport:
         if base_id and base_id not in self.archive.bases():
             raise WorkspaceError("知识库已删除，请重新选择。")
@@ -198,6 +213,7 @@ class Workspace:
     def report(self, doc):
         return self.archive.get(doc), self.chunks(doc)
 
+    @index_write
     def reparse(self, doc, vision=None, path=None):
         self.sparse = None
         self._add_file(path or self.archive.original(doc), vision, doc)
@@ -280,6 +296,7 @@ class Workspace:
             raise WorkspaceError("索引写入失败，请检查磁盘空间和模型文件。") from exc
         return document_id, True
 
+    @index_write
     def remove(self, document_id: str) -> list[LibraryEntry]:
         self.sparse = None
         self.store.delete(where={"document_id": document_id})

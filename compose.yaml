@@ -1,0 +1,25 @@
+services:
+  server:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+    env_file: .env.server
+    environment:
+      TRACERAG_HOST: "0.0.0.0"
+      TRACERAG_PORT: "8765"
+      TRACERAG_DATA_DIR: /var/lib/tracerag
+      TRACERAG_MODEL_DIR: /opt/tracerag-models
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - server-data:/var/lib/tracerag
+      - server-models:/opt/tracerag-models
+      - ./imports:/imports:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
+volumes:
+  server-data:
+  server-models:

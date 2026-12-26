@@ -1,12 +1,14 @@
 # TraceRAG
 
-**TraceRAG 是一款可追踪检索过程的桌面 RAG 平台。** 支持多文档知识库、片段溯源和检索策略评测。
+**TraceRAG 是一款可追踪检索过程的 RAG 平台。** 支持多文档知识库、片段溯源和检索策略评测。
 
-Windows · Python 3.13 · PySide6 · LangChain · ChromaDB · SQLite
+Windows 桌面端 · [Linux / Docker 独立服务](docs/server.md) · Python 3.13 · LangChain · ChromaDB · SQLite
 
 ![用 README.md 回答文件格式问题](docs/images/chat.png)
 
 ## 快速启动
+
+### Windows 桌面端
 
 安装 64 位 Python 3.13，在项目根目录打开 PowerShell。
 
@@ -20,6 +22,26 @@ py -3.13 -m venv .venv
 首次安装需联网下载依赖和模型，之后可双击 `TraceRAG.cmd` 启动。旧版用户请参阅[向量模型升级](docs/guide.md#向量模型升级)。
 
 在「资料库」[新建知识库](docs/guide.md#知识库与批量导入)，拖入文件夹后点击「在库中提问」。测试中心提供[40 篇文档、400 道题](docs/guide.md#内置数据集)，支持离线评测与[自动调优](docs/guide.md#自动调优)。
+
+在左侧打开 [MCP 服务](docs/guide.md#mcp-服务)，勾选工具或资源并启动，即可让本机 AI 客户端检索知识库、浏览目录或读取文档全文。
+
+### 独立 MCP Server（Linux / Docker Compose）
+
+在安装了 Docker 和 Compose 插件的 Linux x86-64 主机上，从项目根目录运行以下命令。首次启动会下载检索模型，并用 README 创建独立的演示知识库，无需启动桌面端。
+
+~~~bash
+mkdir -p imports
+cp -n .env.server.example .env.server
+docker compose build server
+docker compose run --rm server init-token
+docker compose run --rm server models
+docker compose run --rm server create-base demo
+docker compose run --rm server import --base demo /app/README.md
+docker compose up -d --wait
+curl -fsS http://127.0.0.1:8765/healthz
+~~~
+
+返回 `ok` 后，在同一主机上用支持 Streamable HTTP 的客户端连接 `http://127.0.0.1:8765/mcp`，配置 [Bearer 令牌](docs/server.md#连接客户端) 即可检索知识库和读取文档。已有实例只需运行 `docker compose up -d`。默认仅限本机访问，远程接入、文档导入和 Python 直接启动见[独立 Server 部署指南](docs/server.md)。
 
 ## 用 README.md 试问
 

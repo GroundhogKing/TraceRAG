@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
 )
 
 from .history import History
+from .mcp_dialog import McpDialog
+from .mcp_server import McpServer
 from .knowledge_dialog import KnowledgeDialog
 from .knowledge_page import KnowledgePage, document_row
 from .prompts import PromptLibrary, MODES
@@ -65,6 +67,9 @@ class StudioWindow(QMainWindow, ConversationPanel):
     def __init__(self, workspace: Workspace):
         super().__init__()
         self.workspace = workspace
+        self.mcp = McpServer(workspace)
+        self.mcp_dialog = None
+        QApplication.instance().aboutToQuit.connect(self.mcp.stop)
         self.history = History(workspace.index_dir.parent / "history.sqlite3")
         self.chat_id = None
         self.options = self.history.options()
@@ -166,9 +171,18 @@ class StudioWindow(QMainWindow, ConversationPanel):
         self.chunk_count = label("0 个片段 · ChromaDB", "fine")
         box.addWidget(self.chunk_count)
         column.addWidget(metric)
+        self.mcp_button = button("MCP 服务", "server", "nav")
+        self.mcp_button.clicked.connect(self.mcp_settings)
+        column.addWidget(self.mcp_button)
         column.addWidget(self.action("Prompt 模板", "document", "nav", self.prompt_settings))
         column.addWidget(self.action("模型设置", "sliders", "nav", self.model_settings))
         return frame
+
+    def mcp_settings(self):
+        if self.mcp_dialog is None:
+            self.mcp_dialog = McpDialog(self)
+        self.mcp_dialog.refresh()
+        self.mcp_dialog.exec()
 
     def build_header(self):
         header = panel("header")
@@ -379,6 +393,7 @@ class StudioWindow(QMainWindow, ConversationPanel):
 
     def update_controls(self):
         idle = self.worker is None
+        self.mcp_button.setEnabled(idle or self.mcp.active)
         for widget in self.controls + self.library_controls + self.knowledge.controls:
             widget.setEnabled(idle)
         if self.welcome is not None:
@@ -420,6 +435,7 @@ class StudioWindow(QMainWindow, ConversationPanel):
             self.status.setText("正在处理，请完成后关闭")
             event.ignore()
             return
+        self.mcp.stop()
         super().closeEvent(event)
 
     def choose_files(self):

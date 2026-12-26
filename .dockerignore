@@ -1,0 +1,9 @@
+**
+!requirements-server.txt
+!setup_models.py
+!rag_studio/
+!rag_studio/*.py
+rag_studio/**/__pycache__/
+rag_studio/**/*.pyc
+rag_studio/evaluation/
+!README.md

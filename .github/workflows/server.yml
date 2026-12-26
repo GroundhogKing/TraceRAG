@@ -1,0 +1,41 @@
+name: Linux Server
+on:
+  push:
+    paths:
+      - 'rag_studio/**'
+      - 'tests/test_server.py'
+      - 'requirements-server.txt'
+      - 'Dockerfile'
+      - 'compose.yaml'
+      - '.env.server.example'
+      - '.dockerignore'
+      - 'setup_models.py'
+      - '.github/workflows/server.yml'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the headless image
+        run: |
+          mkdir -p imports
+          sed 's/^TRACERAG_TOOLS=.*/TRACERAG_TOOLS=list_knowledge_bases/' .env.server.example > .env.server
+          docker compose config -q
+          docker compose build server
+      - name: Test CLI and authenticated Streamable HTTP without downloading models
+        run: |
+          docker compose run --rm --entrypoint python -v "$PWD/tests:/app/tests:ro" server -m unittest discover -s tests -p test_server.py -v
+          docker compose run --rm server init-token
+          docker compose run --rm server create-base demo
+          docker compose up -d --wait --wait-timeout 120
+          curl -fsS http://127.0.0.1:8765/healthz
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/mcp)" = 401
+      - if: always()
+        run: docker compose down

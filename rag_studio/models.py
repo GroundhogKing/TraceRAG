@@ -1,4 +1,5 @@
 from functools import lru_cache
+import os
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +16,7 @@ class Encoder:
         from tokenizers import Tokenizer
         import onnxruntime as ort
 
-        folder = Path(__file__).resolve().parents[1] / "data/models" / name
+        folder = Path(os.getenv("TRACERAG_MODEL_DIR") or Path(__file__).resolve().parents[1] / "data/models") / name
         self.tokens = Tokenizer.from_file(str(folder / "tokenizer.json"))
         self.tokens.enable_truncation(max_length=512)
         self.tokens.enable_padding(pad_id=self.tokens.token_to_id("<pad>") or 0)
