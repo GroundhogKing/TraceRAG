@@ -2,6 +2,7 @@
 import json
 from urllib.parse import unquote
 
+from .knowledge_service import MissingItem
 from mcp import McpError
 from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.types import ErrorData, Resource, ResourceTemplate
@@ -17,8 +18,9 @@ def json_content(value):
 
 
 class Catalog:
-    def __init__(self, workspace, enabled):
-        self.workspace = workspace
+    def __init__(self, knowledge, enabled):
+        self.knowledge = knowledge
+        self.workspace = knowledge.workspace
         self.enabled = frozenset(enabled)
 
     def templates(self):
@@ -47,36 +49,26 @@ class Catalog:
         return items
 
     def read(self, uri, info):
-        bases = self.workspace.archive.bases()
-        if "knowledge_bases" in self.enabled:
-            if uri == BASES:
-                info["total"] = len(bases)
-                return json_content({"knowledge_bases": [
-                    dict(knowledge_base_id=b.id, name=b.name, document_count=len(b.documents),
-                         uri=f"{BASES}/{b.id}") for b in bases.values()]})
-            if uri.startswith(BASES + "/"):
-                base = bases.get(unquote(uri[len(BASES) + 1:]))
-                if base:
-                    info["base"] = base.id
-                    docs = []
-                    for d in self.workspace.library(documents=base.documents):
-                        item = dict(document_id=d.document_id, name=d.name, chunk_count=d.chunks)
-                        if "documents" in self.enabled:
-                            item["uri"] = f"{DOCS}/{d.document_id}"
-                        docs.append(item)
-                    info["total"] = len(docs)
-                    return json_content(dict(knowledge_base_id=base.id, name=base.name,
-                                             document_count=len(docs), documents=docs))
-        if "documents" in self.enabled and uri.startswith(DOCS + "/"):
-            doc = uri[len(DOCS) + 1:]
-            if any(doc in b.documents for b in bases.values()):
-                report = self.workspace.archive.get(doc)
-                if report and report.get("blocks"):
-                    text = "\n\n".join(block["text"] for block in report["blocks"])
-                else:
-                    # Legacy indexes can lack a parse report. Do not reopen the original file.
-                    text = "\n\n".join(c.text for c in self.workspace.chunks(doc))
-                if text:
-                    info.update(total=1, refs=[(doc, None)])
-                    return [ReadResourceContents(content=text, mime_type=TEXT)]
+        try:
+            if "knowledge_bases" in self.enabled:
+                if uri == BASES:
+                    result = self.knowledge.list_knowledge_bases()
+                    for item in result["knowledge_bases"]:
+                        item["uri"] = f"{BASES}/{item['knowledge_base_id']}"
+                    info["total"] = len(result["knowledge_bases"])
+                    return json_content(result)
+                if uri.startswith(BASES + "/"):
+                    detail = self.knowledge.base_detail(unquote(uri[len(BASES) + 1:]))
+                    if "documents" in self.enabled:
+                        for doc in detail["documents"]:
+                            doc["uri"] = f"{DOCS}/{doc['document_id']}"
+                    info.update(base=detail["knowledge_base_id"], total=detail["document_count"])
+                    return json_content(detail)
+            if "documents" in self.enabled and uri.startswith(DOCS + "/"):
+                doc = unquote(uri[len(DOCS) + 1:])
+                result = self.knowledge.document_content(doc)
+                info.update(total=1, refs=[(doc, None)])
+                return [ReadResourceContents(content=result["content"], mime_type=TEXT)]
+        except MissingItem:
+            pass
         raise McpError(ErrorData(code=-32002, message="资源不存在或未开放。"))

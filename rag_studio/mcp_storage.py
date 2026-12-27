@@ -23,8 +23,13 @@ class McpStorage:
                 CREATE TABLE IF NOT EXISTS calls(
                     id INTEGER PRIMARY KEY, created TEXT DEFAULT CURRENT_TIMESTAMP,
                     client TEXT, tool TEXT, base TEXT, status TEXT, elapsed INTEGER,
-                    total INTEGER, refs TEXT);
+                    total INTEGER, refs TEXT, protocol TEXT NOT NULL DEFAULT 'MCP');
             """)
+            if not any(row["name"] == "protocol" for row in db.execute("PRAGMA table_info(calls)")):
+                db.execute("BEGIN IMMEDIATE")
+                if not any(row["name"] == "protocol" for row in db.execute("PRAGMA table_info(calls)")):
+                    db.execute("ALTER TABLE calls ADD COLUMN protocol TEXT NOT NULL DEFAULT 'MCP'")
+                db.commit()
             yield db
 
     def token(self, *, rotate=False):
@@ -47,10 +52,10 @@ class McpStorage:
         except (OSError, sqlite3.Error, pywintypes.error):
             raise WorkspaceError("无法读写访问令牌。请检查当前 Windows 账户和数据目录，或重新生成令牌。") from None
 
-    def record(self, client, tool, base, status, elapsed, total, refs):
+    def record(self, client, tool, base, status, elapsed, total, refs, protocol="MCP"):
         with self.connect() as db:
-            db.execute("""INSERT INTO calls(client, tool, base, status, elapsed, total, refs)
-                          VALUES(?,?,?,?,?,?,?)""", (client, tool, base, status, elapsed, total, json.dumps(refs)))
+            db.execute("""INSERT INTO calls(client, tool, base, status, elapsed, total, refs, protocol)
+                          VALUES(?,?,?,?,?,?,?,?)""", (client, tool, base, status, elapsed, total, json.dumps(refs), protocol))
             db.execute("DELETE FROM calls WHERE id <= last_insert_rowid() - ?", (MAX_CALLS,))
 
     def recent(self):

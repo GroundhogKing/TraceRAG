@@ -137,6 +137,62 @@ class McpTests(unittest.TestCase):
                 self.assertEqual(error.exception.error.code, -32002)
             workspace.archive.add_members(self.key, [doc])
 
+    def test_rest_dialog(self):
+        app = QApplication.instance() or QApplication([])
+        app.setStyle("Fusion")
+        app.setStyleSheet(STYLESHEET)
+        with TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            workspace = Workspace(AppConfig(), Path(folder) / "index")
+            win = StudioWindow(workspace)
+            self.server = win.mcp
+            try:
+                win.show()
+                self.wait_for(lambda: win.rest_button.isEnabled())
+                dialog = McpDialog(win, rest=True)
+                dialog.show()
+                QTest.qWait(100)
+                self.assertFalse(dialog.enable_mcp.isChecked())
+                self.assertTrue(dialog.enable_rest.isChecked())
+                self.assertFalse(dialog.rest_docs.isChecked())
+                self.assertEqual(len(dialog.rest_checks), 6)
+                if os.getenv("MCP_PREVIEW"):
+                    dialog.grab().save("docs/images/rest.png")
+                for check in dialog.rest_checks.values():
+                    check.setChecked(False)
+                self.assertFalse(dialog.toggle.isEnabled())
+                dialog.rest_checks["list_knowledge_bases"].setChecked(True)
+                dialog.rest_docs.setChecked(True)
+                with socket.socket() as sock:
+                    sock.bind((HOST, 0))
+                    dialog.port.setValue(sock.getsockname()[1])
+                dialog.toggle.click()
+                self.wait_for(lambda: dialog.open_docs.isEnabled())
+                self.assertIn("运行中", win.rest_button.text())
+                self.assertNotIn("运行中", win.mcp_button.text())
+                self.assertFalse(dialog.enable_mcp.isEnabled())
+                url = dialog.url.text()
+                with httpx.Client(trust_env=False) as client:
+                    self.assertEqual(client.get(url + "/bases").status_code, 401)
+                    root = url.removesuffix("/api/v1")
+                    schema = client.get(root + "/openapi.json").json()
+                    self.assertEqual(list(schema["paths"]), ["/api/v1/bases"])
+                    client.headers["Authorization"] = f"Bearer {self.server.token}"
+                    self.assertEqual(client.get(url + "/bases").status_code, 200)
+                    self.assertEqual(client.post(url + "/search").status_code, 404)
+                    self.assertEqual(client.get(root + "/mcp").status_code, 404)
+                dialog.close()
+                reopened = McpDialog(win, rest=True)
+                self.assertTrue(reopened.rest_docs.isChecked())
+                self.assertFalse(reopened.rest_checks["documents"].isChecked())
+                self.assertFalse(reopened.enable_mcp.isChecked())
+                reopened.toggle.click()
+                self.wait_for(lambda: not self.server.active)
+            finally:
+                self.server.stop()
+                self.wait_for(lambda: not self.server.active)
+                win.close()
+                win.history.db.close()
+
     def test_http_tools(self):
         app = QApplication.instance() or QApplication([])
         from PySide6.QtGui import QFontDatabase
@@ -160,6 +216,7 @@ class McpTests(unittest.TestCase):
                 QTest.qWait(100)
                 if os.getenv("MCP_PREVIEW"):
                     dialog.grab().save("docs/images/mcp.png")
+                dialog.enable_rest.setChecked(True)
                 with socket.socket() as sock:
                     sock.bind((HOST, 0))
                     sock.listen()
@@ -180,6 +237,10 @@ class McpTests(unittest.TestCase):
                     self.assertEqual(client.get(self.url, headers={"Authorization": f"Bearer {token}",
                                                                   "Origin": "https://example.com"}).status_code, 403)
                 args = asyncio.run(self.check_tools(self.key, other, doc))
+                with httpx.Client(trust_env=False) as client:
+                    url = self.url.removesuffix("/mcp") + f"/api/v1/documents/{doc}/content"
+                    self.assertEqual(client.get(url, headers={"Authorization": f"Bearer {token}"}).status_code, 200)
+                self.assertEqual(self.server.storage.recent()[0]["protocol"], "REST")
                 calls = CallDialog(dialog)
                 calls.show()
                 self.assertIn("retrieval.md", calls.detail.toPlainText())
@@ -187,7 +248,7 @@ class McpTests(unittest.TestCase):
                     QTest.qWait(100)
                     calls.grab().save("docs/images/mcp_calls.png")
                 asyncio.run(self.check_invalid(self.key, other, doc, args))
-                self.wait_for(lambda: calls.table.rowCount() == 12)
+                self.wait_for(lambda: calls.table.rowCount() == 13)
                 rows = self.server.storage.recent()
                 self.assertEqual(rows[0]["status"], "失败")
                 self.assertEqual(rows[0]["client"], "Python HTTPX")

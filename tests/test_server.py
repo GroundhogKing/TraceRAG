@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -16,6 +17,7 @@ from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
 
 from rag_studio.llm import WorkspaceError
+from rag_studio.mcp_storage import McpStorage
 from rag_studio.server import Settings, parser, public_origin
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,6 +105,11 @@ class ServerTests(unittest.TestCase):
                 public_origin(value)
         with patch.dict(os.environ, self.env, clear=True):
             settings = Settings.load(parser().parse_args([]))
+            self.assertFalse(settings.rest)
+            for key, value in (("TRACERAG_REST_ENABLED", "yes"), ("TRACERAG_REST_ENDPOINTS", "bad"),
+                               ("TRACERAG_REST_DOCS", "1")):
+                with patch.dict(os.environ, {key: value}), self.assertRaises(WorkspaceError):
+                    Settings.load(parser().parse_args([]))
             for args in (["--port", "8767"], ["serve", "--port", "8767"], ["--port", "8767", "serve"]):
                 self.assertEqual(Settings.load(parser().parse_args(args)).port, 8767)
             with self.assertRaises(WorkspaceError):
@@ -112,6 +119,32 @@ class ServerTests(unittest.TestCase):
             os.environ["TRACERAG_TOOLS"] = "not_a_tool"
             with self.assertRaises(WorkspaceError):
                 Settings.load(parser().parse_args([]))
+
+    def test_protocol_migration(self):
+        storage = McpStorage(self.data)
+        db = sqlite3.connect(storage.path)
+        db.executescript("""
+            CREATE TABLE calls(id INTEGER PRIMARY KEY, created TEXT, client TEXT, tool TEXT,
+                               base TEXT, status TEXT, elapsed INTEGER, total INTEGER, refs TEXT);
+            INSERT INTO calls(tool) VALUES('search');
+        """)
+        db.close()
+        storage.record("test", "documents", "", "成功", 1, 1, [], protocol="REST")
+        self.assertEqual([row["protocol"] for row in storage.recent()], ["REST", "MCP"])
+
+    def test_rest_only(self):
+        self.env.update(TRACERAG_TOOLS="", TRACERAG_RESOURCES="", TRACERAG_REST_ENABLED="true",
+                        TRACERAG_REST_ENDPOINTS="list_knowledge_bases,knowledge_bases", TRACERAG_REST_DOCS="true")
+        self.cli("init-token")
+        self.cli("create-base", "演示")
+        self.start()
+        with httpx.Client(base_url=self.url, trust_env=False) as client:
+            schema = client.get("/openapi.json").json()
+            self.assertEqual(set(schema["paths"]), {"/api/v1/bases", "/api/v1/bases/{base_id}"})
+            client.headers["Authorization"] = "Bearer " + self.key.read_text().strip()
+            self.assertEqual(client.post("/mcp", json={}).status_code, 404)
+            self.assertEqual(client.get("/api/v1/documents/test/content").status_code, 404)
+            self.assertEqual(client.get("/api/v1/bases").json()["knowledge_bases"][0]["name"], "演示")
 
     def test_standalone(self):
         self.cli("init-token")
@@ -123,6 +156,8 @@ class ServerTests(unittest.TestCase):
         proc = self.start()
         headers = {"Authorization": f"Bearer {token}"}
         with httpx.Client(trust_env=False) as client:
+            for path in ("/api/v1/bases", "/docs", "/openapi.json"):
+                self.assertEqual(client.get(self.url + path, headers=headers).status_code, 404)
             self.assertEqual(client.get(self.url + "/mcp").status_code, 401)
             for header, code in [({"Host": "invalid.example"}, 421), ({"Origin": "https://invalid.example"}, 403)]:
                 self.assertEqual(client.get(self.url + "/mcp", headers=headers | header).status_code, code)
@@ -133,16 +168,31 @@ class ServerTests(unittest.TestCase):
         self.cli("init-token", "--rotate")
         new = self.key.read_text().strip()
         self.assertNotEqual(new, token)
-        self.env.update(TRACERAG_TOOLS="", TRACERAG_RESOURCES="knowledge_bases")
+        self.env.update(TRACERAG_TOOLS="", TRACERAG_RESOURCES="knowledge_bases",
+                        TRACERAG_REST_ENABLED="true", TRACERAG_REST_ENDPOINTS="list_knowledge_bases,knowledge_bases")
         self.start()
         with httpx.Client(trust_env=False) as client:
             self.assertEqual(client.get(self.url + "/mcp", headers=headers).status_code, 401)
         asyncio.run(self.use(new))
+        with httpx.Client(base_url=self.url, trust_env=False) as client:
+            self.assertEqual(client.get("/api/v1/bases").status_code, 401)
+            self.assertEqual(client.get("/api/v1/bases", headers=headers).status_code, 401)
+            client.headers["Authorization"] = "Bearer " + new
+            for header, code in [({"Host": "invalid.example"}, 421), ({"Origin": "https://invalid.example"}, 403)]:
+                self.assertEqual(client.get("/api/v1/bases", headers=header).status_code, code)
+            base = client.get("/api/v1/bases").json()["knowledge_bases"][0]["knowledge_base_id"]
+            self.assertEqual(client.get("/api/v1/bases/" + base).json()["name"], "演示")
+            self.assertEqual(client.get("/api/v1/bases/missing").status_code, 404)
+            for path in ("/api/v1/bases/" + base + "/documents", "/docs", "/openapi.json"):
+                self.assertEqual(client.get(path).status_code, 404)
+            self.assertEqual(client.post("/api/v1/search", json={}).status_code, 404)
+            self.assertEqual(client.delete("/api/v1/bases/" + base).status_code, 405)
 
     @unittest.skipUnless((MODEL_DIR / "bge-m3/model_quantized.onnx").exists(), "requires local models")
     def test_import_and_search(self):
         self.env["TRACERAG_TOOLS"] = "list_knowledge_bases,list_documents,search,get_chunk"
         self.env["TRACERAG_RESOURCES"] = "knowledge_bases"
+        self.env.update(TRACERAG_REST_ENABLED="true", TRACERAG_REST_DOCS="true")
         self.cli("init-token")
         self.cli("create-base", "演示")
         self.assertEqual(json.loads(self.cli("list-bases"))[0]["document_count"], 0)
@@ -153,6 +203,44 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len(docs), 1)
         proc = self.start()
         asyncio.run(self.use(self.key.read_text().strip(), search=True))
+        with httpx.Client(base_url=self.url, trust_env=False, timeout=30) as client:
+            self.assertIn("/docs/swagger-ui-bundle.js", client.get("/docs").text)
+            self.assertEqual(client.get("/docs/swagger-ui.css").status_code, 200)
+            schema = client.get("/openapi.json").json()
+            self.assertEqual(len(schema["paths"]), 6)
+            self.assertTrue(schema["paths"]["/api/v1/search"]["post"]["security"])
+            self.assertEqual(client.post("/api/v1/search", json={}).status_code, 401)
+            client.headers["Authorization"] = "Bearer " + self.key.read_text().strip()
+            root = "/api/v1/bases"
+            base = client.get(root).json()["knowledge_bases"][0]["knowledge_base_id"]
+            path = root + "/" + base
+            doc = client.get(path + "/documents").json()["documents"][0]
+            self.assertEqual(doc["document_id"], docs[0]["document_id"])
+            url = client.get(path).json()["documents"][0]["content_url"]
+            self.assertIn("2 小时", client.get(url).json()["content"])
+            self.assertEqual(client.get("/api/v1/documents/missing/content").status_code, 404)
+            body = dict(knowledge_base_id=base, query="P0 反馈响应时间", top_k=1)
+            for invalid in (dict(query=" "), dict(top_k=21), dict(method="invalid"), dict(extra=True)):
+                self.assertEqual(client.post("/api/v1/search", json=body | invalid).status_code, 422)
+            result = client.post("/api/v1/search", json=body).json()["results"]
+            self.assertEqual(len(result), 1)
+            self.assertIn("2 小时", result[0]["text"])
+            chunk = path + "/documents/" + doc["document_id"] + "/chunks/" + str(result[0]["chunk_id"])
+            self.assertEqual(client.get(chunk + "?context=6").status_code, 422)
+            ctx = client.get(chunk + "?context=0").json()
+            self.assertEqual(ctx["chunk"]["text"], result[0]["text"])
+            self.assertEqual(ctx["before"] + ctx["after"], [])
+        calls = self.cli("calls", "--limit", "50")
+        self.assertEqual({row["protocol"] for row in json.loads(calls)}, {"MCP", "REST"})
+        self.assertNotIn("P0", calls)
+        self.assertNotIn(self.key.read_text().strip(), calls)
+        self.stop(proc)
+        self.env.update(TRACERAG_REST_ENDPOINTS="knowledge_bases", TRACERAG_TOOLS="")
+        proc = self.start()
+        with httpx.Client(base_url=self.url, trust_env=False,
+                          headers={"Authorization": "Bearer " + self.key.read_text().strip()}) as client:
+            self.assertNotIn("content_url", client.get(path).json()["documents"][0])
+            self.assertEqual(client.get(url).status_code, 404)
         self.stop(proc)
         self.cli("remove-member", "--base", "演示", docs[0]["document_id"])
         self.assertEqual(json.loads(self.cli("list-documents", "--base", "演示")), [])

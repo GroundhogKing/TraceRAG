@@ -1,47 +1,61 @@
 import json
 import sqlite3
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QTimer, Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QDialog, QHBoxLayout, QHeaderView,
-    QMessageBox, QPlainTextEdit, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QMessageBox, QPlainTextEdit, QTableWidget, QTableWidgetItem, QVBoxLayout, QTabWidget, QWidget, QGridLayout,
 )
 
 from .llm import WorkspaceError
 from .mcp_server import DEFAULT_PORT, HOST, RESOURCES, TOOLS
 from .mcp_storage import MAX_CALLS
+from .rest_routes import PREFIX, ROUTES
 from .widgets import Stepper, button, label, panel
 
 
 class McpDialog(QDialog):
-    def __init__(self, parent):
+    def __init__(self, parent, *, rest=False):
         super().__init__(parent)
         self.server = parent.mcp
         self.db = parent.history.db
         row = self.db.execute("SELECT config FROM preferences WHERE id=4").fetchone()
         config = json.loads(row[0]) if row else {}
-        self.setWindowTitle("MCP 服务")
-        self.setFixedWidth(540)
+        self.setWindowTitle("本机服务 · MCP 与 REST API")
+        self.setFixedWidth(656)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(14)
         header = QHBoxLayout()
-        header.addWidget(label("MCP 服务", "title"))
+        header.addWidget(label("本机服务", "title"))
         header.addStretch()
         self.status = label("", "notice")
         header.addWidget(self.status)
         layout.addLayout(header)
-        layout.addWidget(label("通过 Streamable HTTP 连接本机客户端。所选工具和资源对所有知识库生效。开启文档全文后，客户端可读取并向外部模型发送整篇文档。", "muted", True))
+        layout.addWidget(label("仅监听本机。两种协议共用端口和令牌，权限独立。开放全文后，客户端可读取所有库内文档。", "muted", True))
 
         connection = panel("card")
         box = QVBoxLayout(connection)
         box.setContentsMargins(16, 14, 16, 14)
         box.setSpacing(10)
+        protocols = QHBoxLayout()
+        protocols.addWidget(label("启动时开启", "section"))
+        self.enable_mcp = QCheckBox("MCP 服务")
+        self.enable_rest = QCheckBox("REST API")
+        self.enable_mcp.setChecked(config.get("mcp_enabled", bool(row) or not rest))
+        self.enable_rest.setChecked(config.get("rest_enabled", not row and rest))
+        for check in (self.enable_mcp, self.enable_rest):
+            protocols.addSpacing(12)
+            protocols.addWidget(check)
+            check.toggled.connect(self.refresh)
+        protocols.addStretch()
+        box.addLayout(protocols)
         address = QHBoxLayout()
         self.url = label("", "subhead")
         address.addWidget(self.url, 1)
         address.addWidget(label("端口", "section"))
-        self.port = Stepper(1024, 65535, config.get("port", DEFAULT_PORT), "MCP 端口", width=134)
+        self.port = Stepper(1024, 65535, config.get("port", DEFAULT_PORT), "本机服务端口", width=134)
         address.addWidget(self.port)
         box.addLayout(address)
         actions = QHBoxLayout()
@@ -59,7 +73,10 @@ class McpDialog(QDialog):
         box.addLayout(actions)
         layout.addWidget(connection)
 
-        tools = panel("card")
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
+        tools = QWidget()
+        self.tabs.addTab(tools, "MCP 服务")
         box = QVBoxLayout(tools)
         box.setContentsMargins(16, 14, 16, 16)
         box.setSpacing(12)
@@ -80,8 +97,50 @@ class McpDialog(QDialog):
         self.checks = choices("可用工具  ·  只读", TOOLS, config.get("tools", TOOLS))
         # Preserve the original permissions when upgrading a tools-only profile.
         self.resource_checks = choices("可用资源  ·  只读", RESOURCES, config.get("resources", () if row else RESOURCES))
-        layout.addWidget(tools)
-        layout.addWidget(label("启动时保存端口和开放项。修改前请先停止服务。退出应用后服务关闭。", "fine", True))
+        rest_page = QWidget()
+        self.tabs.addTab(rest_page, "REST API")
+        grid = QGridLayout(rest_page)
+        grid.setContentsMargins(16, 14, 16, 14)
+        grid.setVerticalSpacing(10)
+        grid.setHorizontalSpacing(12)
+        grid.setColumnStretch(2, 1)
+        self.rest_heading = label("", "section")
+        grid.addWidget(self.rest_heading, 0, 0, 1, 3)
+        self.rest_checks = {}
+        names = dict(list_knowledge_bases="知识库列表", list_documents="文档列表",
+                     search="检索片段", get_chunk="片段与上下文",
+                     knowledge_bases="知识库详情", documents="文档全文")
+        selected = config.get("rest", ROUTES)
+        for index, (name, (method, path)) in enumerate(ROUTES.items(), 1):
+            check = QCheckBox(names[name])
+            check.setChecked(name in selected)
+            check.toggled.connect(self.refresh)
+            self.rest_checks[name] = check
+            grid.addWidget(check, index, 0)
+            badge = label(method)
+            badge.setAlignment(Qt.AlignCenter)
+            badge.setFixedSize(48, 22)
+            fg, bg = ("#176a57", "#e1f5ee") if method == "GET" else ("#5944b5", "#eeeaff")
+            badge.setStyleSheet(f"color:{fg};background:{bg};border-radius:6px;font-size:11px;font-weight:700")
+            grid.addWidget(badge, index, 1)
+            route = label(path, "fine")
+            route.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            route.setToolTip(method + " " + PREFIX + path)
+            grid.addWidget(route, index, 2)
+        self.rest_docs = QCheckBox("开放本机 Swagger UI 和 OpenAPI 文档")
+        self.rest_docs.setChecked(config.get("rest_docs", False))
+        self.rest_docs.toggled.connect(self.refresh)
+        self.open_docs = button("打开文档", "arrow", hint="在浏览器中打开本机 Swagger UI")
+        self.open_docs.clicked.connect(self.browse_docs)
+        docs_row = QHBoxLayout()
+        docs_row.addWidget(self.rest_docs)
+        docs_row.addStretch()
+        docs_row.addWidget(self.open_docs)
+        grid.addLayout(docs_row, 7, 0, 1, 3)
+        grid.addWidget(label("文档页无需令牌。调试接口时，在 Authorize 中粘贴令牌。", "fine"), 8, 0, 1, 3)
+        self.tabs.setCurrentIndex(1 if rest else 0)
+        self.tabs.currentChanged.connect(self.refresh)
+        layout.addWidget(label("启动时保存设置。停止服务会同时关闭两种协议。关闭窗口后继续运行，退出应用时停止。", "fine", True))
         footer = QHBoxLayout()
         self.calls = button("调用记录", "document")
         self.calls.clicked.connect(self.show_calls)
@@ -102,6 +161,10 @@ class McpDialog(QDialog):
         self.shown_error = ""
         self.timer.timeout.connect(self.refresh)
         self.refresh()
+
+    def browse_docs(self):
+        if not QDesktopServices.openUrl(QUrl(f"http://{HOST}:{self.port.value()}/docs")):
+            self.message.setText("无法打开浏览器")
 
     def copy(self, text, message):
         QApplication.clipboard().setText(text)
@@ -139,14 +202,28 @@ class McpDialog(QDialog):
         if active:
             state = "正在停止…" if self.server.stopping else ("运行中" if running else "正在启动…")
         self.status.setText(state)
-        self.parent().mcp_button.setText("MCP 服务  ·  运行中" if running else "MCP 服务")
-        self.port.setEnabled(not active)
-        self.url.setText(f"http://{HOST}:{self.port.value()}/mcp")
+        mcp = self.enable_mcp.isChecked()
+        rest = self.enable_rest.isChecked()
+        self.parent().mcp_button.setText("MCP 服务  ·  运行中" if running and mcp else "MCP 服务")
+        self.parent().rest_button.setText("REST API  ·  运行中" if running and rest else "REST API")
+        for widget in (self.port, self.enable_mcp, self.enable_rest):
+            widget.setEnabled(not active)
+        showing_rest = self.tabs.currentIndex() == 1
+        path = PREFIX if showing_rest else "/mcp"
+        self.url.setText(f"http://{HOST}:{self.port.value()}{path}")
+        self.address.setEnabled(rest if showing_rest else mcp)
         options = [*self.checks.values(), *self.resource_checks.values()]
         for check in options:
-            check.setEnabled(not active)
+            check.setEnabled(mcp and not active)
+        for check in (*self.rest_checks.values(), self.rest_docs):
+            check.setEnabled(rest and not active)
+        self.open_docs.setEnabled(running and rest and self.rest_docs.isChecked())
+        count = sum(check.isChecked() for check in self.rest_checks.values())
+        self.rest_heading.setText(f"只读接口  ·  已选 {count} / {len(ROUTES)}" if rest else "请在上方勾选 REST API")
         self.toggle.setText("停止服务" if active else "启动服务")
-        self.toggle.setEnabled(running or (not active and any(c.isChecked() for c in options)))
+        valid = (mcp or rest) and (not mcp or any(c.isChecked() for c in options)) and (not rest or count > 0)
+        self.toggle.setEnabled(running or (not active and valid))
+        self.toggle.setToolTip("" if valid else "请为每种已开启的协议至少选择一项能力。")
         if self.shown_error != self.server.error:
             self.shown_error = self.server.error
             self.message.setText(self.shown_error)
@@ -158,12 +235,19 @@ class McpDialog(QDialog):
         else:
             tools = [name for name, check in self.checks.items() if check.isChecked()]
             resources = [name for name, check in self.resource_checks.items() if check.isChecked()]
+            rest = [name for name, check in self.rest_checks.items() if check.isChecked()]
             port = self.port.value()
+            mcp_enabled = self.enable_mcp.isChecked()
+            rest_enabled = self.enable_rest.isChecked()
+            docs = self.rest_docs.isChecked()
+            config = dict(port=port, tools=tools, resources=resources, mcp_enabled=mcp_enabled,
+                          rest_enabled=rest_enabled, rest=rest, rest_docs=docs)
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO preferences VALUES(4, ?)",
-                                (json.dumps(dict(port=port, tools=tools, resources=resources)),))
+                                (json.dumps(config),))
             try:
-                self.server.start(port, tools, resources)
+                self.server.start(port, tools if mcp_enabled else (), resources if mcp_enabled else (),
+                                  rest=rest if rest_enabled else (), rest_docs=rest_enabled and docs)
             except WorkspaceError as exc:
                 QMessageBox.warning(self, "启动失败", str(exc))
         self.refresh()
@@ -190,8 +274,8 @@ class CallDialog(QDialog):
         self.clear_button.clicked.connect(self.clear)
         header.addWidget(self.clear_button)
         layout.addLayout(header)
-        layout.addWidget(label(f"保留最近 {MAX_CALLS} 次工具调用和资源读取。客户端根据请求头推测。记录不含令牌、检索词或文档原文。", "muted", True))
-        columns = ["本地时间", "客户端", "操作", "知识库", "状态", "返回数", "耗时"]
+        layout.addWidget(label(f"保留最近 {MAX_CALLS} 次 MCP 和 REST 调用。客户端根据请求头推测。记录不含令牌、检索词或文档原文。", "muted", True))
+        columns = ["本地时间", "协议", "客户端", "操作", "知识库", "状态", "返回数", "耗时"]
         self.table = QTableWidget(0, len(columns))
         self.table.setHorizontalHeaderLabels(columns)
         self.table.verticalHeader().hide()
@@ -206,9 +290,9 @@ class CallDialog(QDialog):
             QHeaderView::section { background: #efeff8; color: #535871; padding: 7px; border: none; }
             QTableWidget::item { padding: 4px; font-size: 13px; }
         """)
-        for i, width in enumerate((174, 128, 190, 120, 76, 76, 96)):
+        for i, width in enumerate((163, 62, 112, 173, 110, 70, 73, 85)):
             self.table.setColumnWidth(i, width)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
         self.table.currentCellChanged.connect(self.details)
         layout.addWidget(self.table, 1)
         layout.addWidget(label("文档来源  ·  选择一条记录查看", "section"))
@@ -241,11 +325,11 @@ class CallDialog(QDialog):
             if row["id"] == selected:
                 target = i
             base = self.bases.get(row["base"], "已删除" if row["base"] else "—")
-            values = (row["local_time"], row["client"], row["tool"], base, row["status"],
+            values = (row["local_time"], row["protocol"], row["client"], row["tool"], base, row["status"],
                       row["total"] if row["total"] is not None else "—", f"{row['elapsed']} ms")
             for j, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
-                if j >= 4:
+                if j == 1 or j >= 5:
                     item.setTextAlignment(Qt.AlignCenter)
                 self.table.setItem(i, j, item)
         if rows:
@@ -256,7 +340,7 @@ class CallDialog(QDialog):
     def details(self):
         i = self.table.currentRow()
         if i < 0:
-            self.detail.setPlainText("暂无调用记录。客户端调用工具后，记录会自动显示在这里。")
+            self.detail.setPlainText("暂无调用记录。客户端发起调用后，记录会自动显示在这里。")
             return
         row = self.rows[i]
         refs = json.loads(row["refs"])
@@ -265,7 +349,7 @@ class CallDialog(QDialog):
         self.detail.setPlainText("\n".join(lines) or "本次调用没有返回文档片段。")
 
     def clear(self):
-        if QMessageBox.question(self, "清空记录", "确定清空所有 MCP 调用记录？此操作无法撤销。",
+        if QMessageBox.question(self, "清空记录", "确定清空所有 MCP 和 REST 调用记录？此操作无法撤销。",
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
             try:
                 self.server.storage.clear()

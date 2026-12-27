@@ -1,4 +1,4 @@
-"""Foreground MCP server and local administration. No desktop imports."""
+"""Foreground MCP / REST server and local administration. No desktop imports."""
 import argparse
 from dataclasses import asdict, dataclass
 import json
@@ -41,6 +41,8 @@ class Settings:
     port: int
     tools: frozenset[str]
     resources: frozenset[str]
+    rest: frozenset[str]
+    rest_docs: bool
     public_url: str
     log_level: str
 
@@ -58,6 +60,7 @@ class Settings:
             port = 0
         if not 1 <= port <= 65535:
             raise WorkspaceError("端口应为 1–65535。")
+
         def selection(key, choices, default=""):
             raw = os.getenv(key, default).strip()
             values = frozenset(t.strip() for t in raw.split(",")) if raw else frozenset()
@@ -65,14 +68,28 @@ class Settings:
                 raise WorkspaceError(f"{key} 可选 " + ", ".join(choices))
             return values
 
+        def flag(key):
+            value = os.getenv(key, "false").strip().lower()
+            if value not in ("true", "false"):
+                raise WorkspaceError(f"{key} 必须为 true 或 false。")
+            return value == "true"
+
         tools = selection("TRACERAG_TOOLS", TOOLS, ",".join(TOOLS))
         resources = selection("TRACERAG_RESOURCES", RESOURCES)
-        if not tools and not resources:
-            raise WorkspaceError("请至少启用一项工具或资源。")
+        endpoints = TOOLS | RESOURCES
+        rest = selection("TRACERAG_REST_ENDPOINTS", endpoints, ",".join(endpoints))
+        if not flag("TRACERAG_REST_ENABLED"):
+            rest = frozenset()
+        elif not rest:
+            raise WorkspaceError("启用 REST 时请至少选择一个接口。")
+        rest_docs = flag("TRACERAG_REST_DOCS") and bool(rest)
+        if not tools and not resources and not rest:
+            raise WorkspaceError("请至少启用一项工具、资源或 REST 接口。")
         level = os.getenv("TRACERAG_LOG_LEVEL", "info").lower()
         if level not in ("info", "warning", "error"):
             raise WorkspaceError("TRACERAG_LOG_LEVEL 可选 info、warning、error。")
-        return cls(data, host, port, tools, resources, public_origin(os.getenv("TRACERAG_PUBLIC_URL", "")), level)
+        return cls(data, host, port, tools, resources, rest, rest_docs,
+                   public_origin(os.getenv("TRACERAG_PUBLIC_URL", "")), level)
 
     @property
     def token_file(self):
@@ -116,13 +133,17 @@ def serve(cfg, workspace):
     service = McpService(workspace, cfg.credential())
     # Finish any migration and load search models before reporting readiness.
     workspace.store.get(limit=1, include=[])
-    if "search" in cfg.tools:
+    if "search" in cfg.tools or "search" in cfg.rest:
         for model in (EMBEDDING_MODEL, RERANKER_MODEL):
             encoder(model)
-    app = build_app(service, cfg.tools, cfg.port, resources=cfg.resources, public_url=cfg.public_url, health=True)
+    app = build_app(service, cfg.tools, cfg.port, resources=cfg.resources, public_url=cfg.public_url,
+                    health=True, rest=cfg.rest, rest_docs=cfg.rest_docs)
     config = uvicorn.Config(app, host=cfg.host, port=cfg.port, log_level=cfg.log_level,
                             proxy_headers=False, ws="none", access_log=False, timeout_graceful_shutdown=30)
-    print("TraceRAG /mcp · " + ", ".join(sorted(cfg.tools | cfg.resources)), flush=True)
+    if cfg.tools or cfg.resources:
+        print("TraceRAG /mcp · " + ", ".join(sorted(cfg.tools | cfg.resources)), flush=True)
+    if cfg.rest:
+        print("TraceRAG /api/v1 · " + ", ".join(sorted(cfg.rest)), flush=True)
     server = uvicorn.Server(config)
     server.run()
     return 0 if server.started else 1
@@ -169,7 +190,7 @@ def parser():
     bind.add_argument("--port", type=int)
     cli = argparse.ArgumentParser(description=__doc__, parents=[bind])
     commands = cli.add_subparsers(dest="command")
-    commands.add_parser("serve", parents=[bind], help="运行独立 MCP 服务（默认）")
+    commands.add_parser("serve", parents=[bind], help="运行独立 MCP / REST 服务（默认）")
     commands.add_parser("models", help="下载并校验本地模型")
     commands.add_parser("init-token", help="生成密钥文件").add_argument("--rotate", action="store_true")
     commands.add_parser("calls", help="查看调用记录").add_argument("--limit", type=int, default=20)

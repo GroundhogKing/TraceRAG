@@ -61,6 +61,10 @@ def icon(name: str, color: str = ACCENT, size: int = 18) -> QIcon:
     elif name == "spark":
         line((12, 3), (14.7, 9.3), (21, 12), (14.7, 14.7), (12, 21),
              (9.3, 14.7), (3, 12), (9.3, 9.3), (12, 3))
+    elif name == "api":
+        line((7, 6), (2, 12), (7, 18))
+        line((17, 6), (22, 12), (17, 18))
+        line((14, 3), (10, 21))
     elif name == "server":
         for y in (4, 14):
             painter.drawRoundedRect(QRectF(3, y, 18, 6), 1.5, 1.5)

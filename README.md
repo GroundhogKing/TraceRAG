@@ -23,9 +23,9 @@ py -3.13 -m venv .venv
 
 在「资料库」[新建知识库](docs/guide.md#知识库与批量导入)，拖入文件夹后点击「在库中提问」。测试中心提供[40 篇文档、400 道题](docs/guide.md#内置数据集)，支持离线评测与[自动调优](docs/guide.md#自动调优)。
 
-在左侧打开 [MCP 服务](docs/guide.md#mcp-服务)，勾选工具或资源并启动，即可让本机 AI 客户端检索知识库、浏览目录或读取文档全文。
+从左侧打开 [MCP 服务](docs/guide.md#mcp-服务) 或 [REST API](docs/guide.md#只读-rest-api)，选择要开放的能力并启动，即可让本机客户端检索知识库、浏览目录或读取文档全文。
 
-### 独立 MCP Server（Linux / Docker Compose）
+### 独立 Server（Linux / Docker Compose）
 
 在安装了 Docker 和 Compose 插件的 Linux x86-64 主机上，从项目根目录运行以下命令。首次启动会下载检索模型，并用 README 创建独立的演示知识库，无需启动桌面端。
 
@@ -42,6 +42,19 @@ curl -fsS http://127.0.0.1:8765/healthz
 ~~~
 
 返回 `ok` 后，在同一主机上用支持 Streamable HTTP 的客户端连接 `http://127.0.0.1:8765/mcp`，配置 [Bearer 令牌](docs/server.md#连接客户端) 即可检索知识库和读取文档。已有实例只需运行 `docker compose up -d`。默认仅限本机访问，远程接入、文档导入和 Python 直接启动见[独立 Server 部署指南](docs/server.md)。
+
+### 只读 REST API（可选）
+
+独立 Server 默认关闭 REST。按上面的 Docker 步骤启动后，在 `.env.server` 中设置 `TRACERAG_REST_ENABLED=true`，然后在宿主机执行以下命令，用现有 MCP 令牌列出知识库。
+
+~~~bash
+docker compose up -d --wait --force-recreate server
+TOKEN=$(docker compose exec -T server cat /var/lib/tracerag/mcp.key)
+curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8765/api/v1/bases
+unset TOKEN
+~~~
+
+用返回的 `knowledge_base_id` 调用 `POST /api/v1/search` 即可检索。默认模板启用 REST 后会开放全部六个只读接口，包括文档全文。检索示例、接口开关和 Swagger UI 见 [REST API 指南](docs/server.md#rest-api)。
 
 ## 用 README.md 试问
 

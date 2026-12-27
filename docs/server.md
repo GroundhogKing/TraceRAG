@@ -65,6 +65,49 @@ Windows 可在现有项目虚拟环境中运行相同的 Python 命令，先用 
 
 `GET /healthz` 无需凭证，只返回 `ok`，表示服务已完成启动。它不会实时检查每次检索的结果。访问 `/mcp` 缺少令牌或令牌错误返回 401。Host 不在允许列表时返回 421，Origin 不符时返回 403。普通浏览器直接打开 MCP 地址无法完成 MCP 握手。
 
+<a id="rest-api"></a>
+
+## 只读 REST API
+
+桌面端请使用[本机 REST API 设置](guide.md#只读-rest-api)。独立 Server 默认关闭 REST。更新代码后，原生环境先安装最新的 `requirements-server.txt`，Docker 用户需重新构建镜像。编辑 `.env.server`，按需设置以下三项。
+
+~~~dotenv
+TRACERAG_REST_ENABLED=true
+TRACERAG_REST_ENDPOINTS=list_knowledge_bases,list_documents,search,get_chunk,knowledge_bases,documents
+TRACERAG_REST_DOCS=false
+~~~
+
+已有 Docker 实例执行 `docker compose up -d --build --force-recreate server`。原生运行时重启 Server。无需重新导入文档或生成令牌。
+
+- REST 和 MCP 共用同一枚 Bearer 令牌、同一个工作区及索引，开放项分别配置。**开启 REST 且省略 ENDPOINTS 时开放全部六项，包括所有库内文档的解析全文**。仅需检索可只填写 `list_knowledge_bases,search`。禁用的接口不注册，不能通过 API 修改配置。将 MCP 两组开放项同时设为空可只运行 REST。
+- `TRACERAG_REST_DOCS=true` 时，允许无需令牌访问本机 [Swagger UI](http://127.0.0.1:8765/docs) 和 [OpenAPI JSON](http://127.0.0.1:8765/openapi.json)。页面使用本地静态资源，只展示启用的接口。点击 Authorize 输入令牌本身即可调试，业务请求始终需要鉴权。默认不向公网转发文档。
+
+| 方法及路径 | 开放项 | 返回内容 |
+| --- | --- | --- |
+| GET `/api/v1/bases` | `list_knowledge_bases` | `knowledge_bases`，含 ID、名称和文档数 |
+| GET `/api/v1/bases/{base_id}/documents` | `list_documents` | `documents`，含文档 ID、名称和片段数 |
+| POST `/api/v1/search` | `search` | `results`，含排名、文档信息、片段编号、位置和原文 |
+| GET `/api/v1/bases/{base_id}/documents/{doc_id}/chunks/{chunk_id}?context=1` | `get_chunk` | `chunk`、`before`、`after`，片段从 1 编号，前后各 0–5 个 |
+| GET `/api/v1/bases/{base_id}` | `knowledge_bases` | 知识库详情及文档清单，开放全文时包含相对路径 `content_url` |
+| GET `/api/v1/documents/{doc_id}/content` | `documents` | `document_id`、`name` 和解析全文 `content`，仅限至少属于一个知识库的文档 |
+
+以下示例在服务器本机执行，先安全设置环境变量 `TRACERAG_TOKEN`，将第二条命令中的 ID 替换为第一条返回的 `knowledge_base_id`。检索参数和默认值与 [MCP search](guide.md#可用工具) 一致。
+
+~~~bash
+url=http://127.0.0.1:8765/api/v1
+curl -fsS -H "Authorization: Bearer $TRACERAG_TOKEN" "$url/bases"
+curl -fsS -H "Authorization: Bearer $TRACERAG_TOKEN" -H "Content-Type: application/json" \
+  -d '{"knowledge_base_id":"kb:替换为实际ID","query":"如何启动 TraceRAG？","top_k":5,"method":"hybrid","rerank":true}' "$url/search"
+~~~
+
+令牌无效返回 401，Origin 或 Host 被拒绝返回 403 或 421，资源缺失或接口未开放返回 404，参数不合法返回 422，索引繁忙返回 503。使用 `calls` 查看已进入业务处理的调用，`protocol` 区分 `REST` 和 `MCP`，历史记录标为 `MCP`。不记录查询内容、正文或令牌。
+
+### 远程访问
+
+现有反向代理默认仅转发 `/mcp`。启用远程 REST 时，保留鉴权、请求头校验及原始路径，禁止直接暴露 8765。使用本仓库的 Caddy 脚本时，在 HTTPS 站点内、`route {` 之前定义 `@tracerag path /mcp /api/v1/*`。再把原有的 `handle /mcp {` 改为 `handle @tracerag {`，保留原处理块内容和末尾的 404。不要使用会移除路径前缀的 `handle_path`。
+
+使用 Nginx 示例时，复制 `location = /mcp` 块并将新块首行替换为 `location ^~ /api/v1/ {`。验证配置后重新加载对应代理，确认公网无令牌访问 `/api/v1/bases` 返回 401。保留原有博客及其他路由。
+
 ## 知识库维护
 
 本地管理命令不会通过 HTTP 提供。为避免多个进程同时操作本地 Chroma 索引，除 `calls` 外，执行下列命令前先停服。文件锁冲突会返回非零退出码。更新文档后无需重建镜像。
@@ -103,6 +146,9 @@ docker compose up -d
 | `TRACERAG_PUBLIC_URL` | 可选的 HTTPS 来源，例如 `https://rag.example.com`，不加路径 |
 | `TRACERAG_TOOLS` | 逗号分隔的工具名，未设置时开放四项。设为空字符串可关闭全部工具 |
 | `TRACERAG_RESOURCES` | `knowledge_bases` 开放知识库目录与文档清单，`documents` 开放所有库内文档全文。新模板包含两项，旧配置缺失此变量或值为空时关闭资源 |
+| `TRACERAG_REST_ENABLED` | 默认 `false`。设为 `true` 开放只读 REST 接口 |
+| `TRACERAG_REST_ENDPOINTS` | 逗号分隔的[接口开放项](#rest-api)。省略时默认六项，启用 REST 时不能为空 |
+| `TRACERAG_REST_DOCS` | 默认 `false`。需同时启用 REST 才会提供 Swagger UI 和 OpenAPI JSON |
 | `TRACERAG_DATA_DIR` | 原生默认 `data/server`，容器内 `/var/lib/tracerag`。其下 `chroma/` 保存索引、知识库和调用记录 |
 | `TRACERAG_MODEL_DIR` | 原生默认 `data/models`，容器内 `/opt/tracerag-models` |
 | `TRACERAG_MCP_TOKEN_FILE` | 默认数据目录下的 `mcp.key`。Linux 新建文件仅当前用户可读写，明文存储，需限制目录和备份权限 |
@@ -113,7 +159,7 @@ docker compose up -d
 
 ### 仅开放知识库和文档资源
 
-在 `.env.server` 中设置以下两行，可只提供 MCP Resources，无需开启工具或加载检索模型。工具和资源共用 Bearer 令牌。两组同时为空或包含未知项时启动会失败。
+在 `.env.server` 中保持 REST 关闭，设置以下两行即可只提供 MCP Resources，无需开启工具或加载检索模型。工具和资源共用 Bearer 令牌。所有协议均未开放任何能力或配置包含未知项时启动会失败。
 
 ~~~dotenv
 TRACERAG_TOOLS=

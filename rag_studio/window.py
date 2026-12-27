@@ -136,7 +136,7 @@ class StudioWindow(QMainWindow, ConversationPanel):
         frame.setFixedWidth(236)
         column = QVBoxLayout(frame)
         column.setContentsMargins(16, 22, 16, 17)
-        column.setSpacing(8)
+        column.setSpacing(6)
 
         brand = QWidget()
         row = QHBoxLayout(brand)
@@ -160,6 +160,7 @@ class StudioWindow(QMainWindow, ConversationPanel):
             widget.clicked.connect(callback)
             column.addWidget(widget)
         self.build_history(column)
+        self.chats.setMinimumHeight(42)
 
         metric = panel("metric")
         box = QVBoxLayout(metric)
@@ -174,13 +175,17 @@ class StudioWindow(QMainWindow, ConversationPanel):
         self.mcp_button = button("MCP 服务", "server", "nav")
         self.mcp_button.clicked.connect(self.mcp_settings)
         column.addWidget(self.mcp_button)
+        self.rest_button = button("REST API", "api", "nav")
+        self.rest_button.clicked.connect(lambda: self.mcp_settings(rest=True))
+        column.addWidget(self.rest_button)
         column.addWidget(self.action("Prompt 模板", "document", "nav", self.prompt_settings))
         column.addWidget(self.action("模型设置", "sliders", "nav", self.model_settings))
         return frame
 
-    def mcp_settings(self):
+    def mcp_settings(self, *, rest=False):
         if self.mcp_dialog is None:
-            self.mcp_dialog = McpDialog(self)
+            self.mcp_dialog = McpDialog(self, rest=rest)
+        self.mcp_dialog.tabs.setCurrentIndex(1 if rest else 0)
         self.mcp_dialog.refresh()
         self.mcp_dialog.exec()
 
@@ -394,6 +399,7 @@ class StudioWindow(QMainWindow, ConversationPanel):
     def update_controls(self):
         idle = self.worker is None
         self.mcp_button.setEnabled(idle or self.mcp.active)
+        self.rest_button.setEnabled(idle or self.mcp.active)
         for widget in self.controls + self.library_controls + self.knowledge.controls:
             widget.setEnabled(idle)
         if self.welcome is not None:
